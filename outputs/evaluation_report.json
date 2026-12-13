@@ -1,0 +1,208 @@
+{
+  "model_version": "skyguard-hybrid-1.1.0",
+  "metrics": {
+    "precision": 0.8908,
+    "recall": 0.797,
+    "f1": 0.8413,
+    "roc_auc": 0.9744,
+    "pr_auc": 0.7972,
+    "false_positive_rate_clean": 0.00306,
+    "mean_detection_delay_hours": 1.23,
+    "root_cause_accuracy_on_anomalies": 0.7895,
+    "weather_false_alarms": 0.0,
+    "weather_event_hours": 24.0,
+    "test_rows": 4380.0,
+    "true_anomaly_rows": 133.0
+  },
+  "confusion_matrix": {
+    "tn": 4234,
+    "fp": 13,
+    "fn": 27,
+    "tp": 106
+  },
+  "per_category_metrics": {
+    "CALIBRATION_DRIFT": {
+      "precision": 0.9423,
+      "recall": 0.6901,
+      "f1": 0.7967,
+      "support": 71.0
+    },
+    "COMMUNICATION_ERROR": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 13.0
+    },
+    "FROZEN_SENSOR": {
+      "precision": 0.7059,
+      "recall": 0.8276,
+      "f1": 0.7619,
+      "support": 29.0
+    },
+    "MULTIVARIATE_FAULT": {
+      "precision": 0.875,
+      "recall": 1.0,
+      "f1": 0.9333,
+      "support": 7.0
+    },
+    "SENSOR_SPIKE": {
+      "precision": 1.0,
+      "recall": 0.9231,
+      "f1": 0.96,
+      "support": 13.0
+    }
+  },
+  "baseline_comparison": {
+    "baseline_precision": 0.32,
+    "baseline_recall": 0.1805,
+    "baseline_f1": 0.2308,
+    "baseline_pr_auc": 0.2059,
+    "baseline_weather_false_alarms": 4.0
+  },
+  "imputation_rmse": {
+    "temp": 1.371,
+    "pres": 0.403,
+    "rhum": 6.266
+  },
+  "lstm_autoencoder": {
+    "seq_len": 24,
+    "hidden_dim": 16,
+    "latent_dim": 8,
+    "use_attention": true,
+    "max_epochs": 30,
+    "epochs_ran": 30,
+    "best_epoch": 30,
+    "best_val_loss": 0.05819,
+    "stopped_early": false,
+    "loss_history": [
+      0.62503,
+      0.38134,
+      0.1042,
+      0.0776,
+      0.0667,
+      0.0597,
+      0.05555,
+      0.05354,
+      0.05231,
+      0.05037,
+      0.04858,
+      0.04566,
+      0.04339,
+      0.04034,
+      0.03856,
+      0.03858,
+      0.03785,
+      0.03692,
+      0.03625,
+      0.03433,
+      0.03353,
+      0.03308,
+      0.03288,
+      0.03248,
+      0.03199,
+      0.03178,
+      0.03107,
+      0.03068,
+      0.02993,
+      0.02943
+    ],
+    "val_loss_history": [
+      0.711,
+      0.28272,
+      0.18167,
+      0.13896,
+      0.11031,
+      0.10653,
+      0.08992,
+      0.0937,
+      0.08491,
+      0.08511,
+      0.08079,
+      0.0868,
+      0.08064,
+      0.07528,
+      0.07225,
+      0.07836,
+      0.06501,
+      0.06603,
+      0.06696,
+      0.06124,
+      0.06218,
+      0.06023,
+      0.06171,
+      0.06,
+      0.05929,
+      0.0586,
+      0.05865,
+      0.06179,
+      0.06104,
+      0.05819
+    ],
+    "lr_history": [
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.011,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.0055,
+      0.00275,
+      0.00275
+    ]
+  },
+  "stream_stats": {
+    "total_processed": 240,
+    "total_alerts": 1,
+    "mean_latency_ms": 112.64,
+    "p95_latency_ms": 127.1,
+    "max_latency_ms": 137.77
+  },
+  "health_report": {
+    "station": "10637",
+    "overall_status": "HEALTHY",
+    "overall_score": 89.9,
+    "parameter_scores": {
+      "temp": 86.0,
+      "pres": 96.6,
+      "rhum": 87.2
+    },
+    "drift_estimates": {
+      "temp": 1.12,
+      "pres": 0.39,
+      "rhum": 4.4
+    },
+    "maintenance_actions": [
+      "All sensors operating within WMO tolerances; continue routine monitoring."
+    ]
+  },
+  "edge_esp32": {
+    "header_path": "E:\\SkyGuard Ai\\outputs\\esp32\\skyguard_esp32_model.h",
+    "sketch_path": "E:\\SkyGuard Ai\\firmware\\esp32_skyguard\\esp32_skyguard.ino",
+    "tree_depth": 7,
+    "node_count": 23,
+    "estimated_flash_bytes": 1064,
+    "estimated_ram_bytes": 488,
+    "edge_binary_f1": 0.9178
+  }
+}

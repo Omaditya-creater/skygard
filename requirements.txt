@@ -1,0 +1,9 @@
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.4
+shap>=0.44
+plotly>=5.18
+meteostat>=2.0
+pytest>=8.0
+ruff>=0.4
+mypy>=1.10

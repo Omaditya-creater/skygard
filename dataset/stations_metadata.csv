@@ -1,0 +1,6 @@
+station_id,name,country,latitude,longitude,elevation,distance_from_target_km
+10637,Frankfurt Airport,DE,50.05,8.6,111,0.0
+10640,Offenbach am Main,DE,50.1167,8.7333,98,12.06
+D1424,Frankfurt  Westend,DE,50.1269,8.6694,124,9.88
+D4090,Raunheim,DE,50.0056,8.4291,89,13.17
+10641,Offenbach Wetterpark,DE,50.0894,8.7864,119,14.01

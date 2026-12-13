@@ -1,0 +1,905 @@
+"""Hybrid Physics + ML + Spatial Anomaly Detector, Imputer, and Sensor Health Monitor."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor, IsolationForest, RandomForestClassifier
+
+from skyguard.config import (
+    CANONICAL_PARAMETER_NAMES,
+    CORE_PARAMETERS,
+    MODEL_VERSION,
+    CanonicalCategory,
+    DetectorConfig,
+    HealthStatus,
+    PhysicsBounds,
+    RootCause,
+    Severity,
+    to_canonical_category,
+)
+from skyguard.explainer import FeatureContribution, SkyGuardExplainer
+from skyguard.features import BASE_FEATURE_COLUMNS, FEATURE_COLUMNS, extract_features
+from skyguard.lstm_autoencoder import LSTMAutoencoder
+from skyguard.preprocessing import DataPreprocessor
+
+
+@dataclass(frozen=True)
+class DetectionResult:
+    """Structured prediction for a single AWS observation."""
+
+    timestamp: str
+    station: str
+    temp: float | None
+    pres: float | None
+    rhum: float | None
+    is_anomaly: bool
+    anomaly_score: float
+    confidence: float
+    severity: Severity
+    root_cause: RootCause
+    reason: str
+    shap_explanation: str
+    top_features: tuple[FeatureContribution, ...]
+    imputed_temp: float
+    imputed_pres: float
+    imputed_rhum: float
+    probable_category: CanonicalCategory = CanonicalCategory.NORMAL
+    affected_parameters: tuple[str, ...] = ()
+    model_version: str = MODEL_VERSION
+    pres_roc_3h: float = 0.0
+    temp_roc_1h: float = 0.0
+
+
+@dataclass(frozen=True)
+class SensorHealthReport:
+    """Per-parameter and station-level predictive maintenance summary."""
+
+    station: str
+    overall_status: HealthStatus
+    overall_score: float
+    parameter_scores: dict[str, float]
+    parameter_statuses: dict[str, HealthStatus]
+    drift_estimates: dict[str, float]
+    anomaly_rate_pct: float
+    maintenance_actions: tuple[str, ...]
+
+
+def _synthesize_training_faults(clean_df: pd.DataFrame, seed: int = 101) -> pd.DataFrame:
+    """Generate diverse labeled fault examples from clean AWS data of any length >= 200."""
+    rng = np.random.default_rng(seed)
+    df = clean_df.copy().reset_index(drop=True)
+    for col in CORE_PARAMETERS:
+        df[col] = df[col].astype(float)
+        nbr_col = f"nbr_{col}_median"
+        if nbr_col in df.columns:
+            df[nbr_col] = df[nbr_col].astype(float)
+
+    df["is_anomaly"] = 0
+    df["true_root_cause"] = RootCause.NORMAL.value
+
+    n = len(df)
+    if n < 200:
+        raise ValueError("Need at least 200 rows to synthesize training faults.")
+
+    occupied = np.zeros(n, dtype=bool)
+    occupied[: min(60, n // 5)] = True
+
+    def _alloc(length: int) -> int | None:
+        for _ in range(250):
+            start = int(rng.integers(min(60, n // 5), max(min(61, n // 5), n - length - 10)))
+            if not occupied[max(0, start - 6) : min(n, start + length + 6)].any():
+                occupied[start : start + length] = True
+                return start
+        return None
+
+    scale = max(1, n // 1500)
+
+    # Spikes
+    for i in range(6 * scale):
+        idx = _alloc(1)
+        if idx is None:
+            continue
+        p = CORE_PARAMETERS[i % 3]
+        if p == "temp":
+            df.loc[idx, "temp"] = round(float(df.loc[idx, "temp"]) + float(rng.choice([-1, 1]) * rng.uniform(14, 28)), 1)
+        elif p == "pres":
+            df.loc[idx, "pres"] = round(float(df.loc[idx, "pres"]) + float(rng.choice([-1, 1]) * rng.uniform(12, 24)), 1)
+        else:
+            df.loc[idx, "rhum"] = 4.0 if float(df.loc[idx, "rhum"]) > 55.0 else 100.0
+        df.loc[idx, "is_anomaly"] = 1
+        df.loc[idx, "true_root_cause"] = RootCause.SENSOR_SPIKE.value
+
+    # Frozen sensors
+    for i in range(3 * scale):
+        dur = 10
+        idx = _alloc(dur)
+        if idx is None:
+            continue
+        mode = i % 3
+        t0, p0, r0 = float(df.loc[idx, "temp"]), float(df.loc[idx, "pres"]), float(df.loc[idx, "rhum"])
+        for off in range(dur):
+            if mode in (0, 2):
+                df.loc[idx + off, "temp"] = t0
+            if mode in (1, 2):
+                df.loc[idx + off, "pres"] = p0
+            if mode == 2:
+                df.loc[idx + off, "rhum"] = r0
+            if off >= 5:
+                df.loc[idx + off, "is_anomaly"] = 1
+                df.loc[idx + off, "true_root_cause"] = RootCause.FROZEN_SENSOR.value
+
+    # Calibration drift
+    for i in range(2 * scale):
+        dur = min(56, max(24, n // 15))
+        idx = _alloc(dur)
+        if idx is None:
+            continue
+        p = CORE_PARAMETERS[i % 3]
+        max_bias = {"temp": 5.0, "pres": -8.0, "rhum": 20.0}[p]
+        for off in range(dur):
+            frac = (off + 1) / dur
+            val = float(df.loc[idx + off, p]) + max_bias * frac
+            if p == "rhum":
+                val = float(np.clip(val, 1.0, 100.0))
+            df.loc[idx + off, p] = round(val, 1)
+            if frac >= 0.5:
+                df.loc[idx + off, "is_anomaly"] = 1
+                df.loc[idx + off, "true_root_cause"] = RootCause.CALIBRATION_DRIFT.value
+
+    # Communication errors
+    sentinels = (-999.9, 9999.0, -99.9)
+    for i in range(4 * scale):
+        idx = _alloc(2)
+        if idx is None:
+            continue
+        for off in range(2):
+            if i % 2 == 0:
+                df.loc[idx + off, CORE_PARAMETERS[i % 3]] = np.nan
+            else:
+                sv = sentinels[i % len(sentinels)]
+                df.loc[idx + off, "temp"] = sv
+                df.loc[idx + off, "rhum"] = sv
+            df.loc[idx + off, "is_anomaly"] = 1
+            df.loc[idx + off, "true_root_cause"] = RootCause.COMMUNICATION_ERROR.value
+
+    # Multivariate faults
+    for i in range(4 * scale):
+        idx = _alloc(2)
+        if idx is None:
+            continue
+        for off in range(2):
+            if i % 2 == 0:
+                df.loc[idx + off, "temp"] = 39.5
+                df.loc[idx + off, "rhum"] = 96.0
+            else:
+                df.loc[idx + off, "temp"] = round(float(df.loc[idx + off, "temp"]) + 8.5, 1)
+                df.loc[idx + off, "rhum"] = round(min(99.0, float(df.loc[idx + off, "rhum"]) + 30.0), 1)
+                df.loc[idx + off, "pres"] = round(float(df.loc[idx + off, "pres"]) - 6.0, 1)
+            df.loc[idx + off, "is_anomaly"] = 1
+            df.loc[idx + off, "true_root_cause"] = RootCause.MULTIVARIATE_FAULT.value
+
+    # Genuine weather events (negative controls with is_anomaly = 0)
+    for _ in range(2 * scale):
+        idx = _alloc(6)
+        if idx is None:
+            continue
+        for off, (dt, dp, dr) in enumerate(
+            [(-2.0, -3.0, 8.0), (-5.0, -7.0, 18.0), (-6.5, -9.0, 22.0), (-5.5, -7.0, 16.0), (-3.5, -4.0, 10.0), (-2.0, -1.5, 5.0)]
+        ):
+            r = idx + off
+            nt = round(float(df.loc[r, "temp"]) + dt, 1)
+            np_ = round(float(df.loc[r, "pres"]) + dp, 1)
+            nr = round(float(np.clip(df.loc[r, "rhum"] + dr, 5.0, 100.0)), 1)
+            df.loc[r, "temp"] = nt
+            df.loc[r, "pres"] = np_
+            df.loc[r, "rhum"] = nr
+            if "nbr_temp_median" in df.columns:
+                df.loc[r, "nbr_temp_median"] = nt + float(rng.normal(0.0, 0.3))
+                df.loc[r, "nbr_pres_median"] = np_ + float(rng.normal(0.0, 0.25))
+                df.loc[r, "nbr_rhum_median"] = float(np.clip(nr + rng.normal(0.0, 1.5), 5.0, 100.0))
+
+    return df
+
+
+class SkyGuardDetector:
+    """Hybrid Physics + IsolationForest + RandomForest + SHAP + Imputer AWS detector."""
+
+    def __init__(
+        self,
+        bounds: PhysicsBounds | None = None,
+        config: DetectorConfig | None = None,
+    ) -> None:
+        self.bounds = bounds or PhysicsBounds()
+        self.config = config or DetectorConfig()
+
+        self.preprocessor = DataPreprocessor(self.config)
+        self.iso_forest = IsolationForest(
+            n_estimators=150,
+            contamination=self.config.isolation_contamination,
+            random_state=self.config.random_state,
+        )
+        self.lstm_ae = LSTMAutoencoder(random_state=self.config.random_state)
+        self.fault_clf = RandomForestClassifier(
+            n_estimators=120,
+            max_depth=12,
+            min_samples_leaf=3,
+            class_weight="balanced",
+            random_state=self.config.random_state,
+            n_jobs=-1,
+        )
+        self.cause_clf = RandomForestClassifier(
+            n_estimators=120,
+            max_depth=12,
+            min_samples_leaf=2,
+            class_weight="balanced",
+            random_state=self.config.random_state,
+            n_jobs=-1,
+        )
+
+        self._iso_low: float = -0.15
+        self._iso_high: float = 0.25
+        self._spatial_baseline_offset: dict[str, float] = {p: 0.0 for p in CORE_PARAMETERS}
+        self._spatial_imputers: dict[str, HistGradientBoostingRegressor] = {}
+        self._temporal_imputers: dict[str, HistGradientBoostingRegressor] = {}
+        self.explainer: SkyGuardExplainer | None = None
+        self.is_fitted: bool = False
+
+    def fit(self, clean_train_df: pd.DataFrame) -> SkyGuardDetector:
+        """Fit IsolationForest, LSTM Autoencoder, supervised ML, SHAP, and imputers on clean data."""
+        clean = clean_train_df.copy().reset_index(drop=True)
+        clean_base_feats = extract_features(clean, self.bounds, self.config)
+
+        # Learn natural station-to-neighbor microclimate baseline offsets
+        for p in CORE_PARAMETERS:
+            self._spatial_baseline_offset[p] = float(clean_base_feats[f"{p}_spatial_diff"].median())
+
+        # 1. Stage 3a: Unsupervised Isolation Forest on scaled clean baseline features
+        x_clean_scaled = self.preprocessor.fit_scaler(clean_base_feats[list(BASE_FEATURE_COLUMNS)])
+        self.iso_forest.fit(x_clean_scaled)
+        raw_scores = self.iso_forest.decision_function(x_clean_scaled)
+        self._iso_low = float(np.quantile(raw_scores, 0.005))
+        self._iso_high = float(np.quantile(raw_scores, 0.95))
+
+        # 2. Stage 3b: Sequence-to-Sequence LSTM Autoencoder on normal temporal windows
+        self.lstm_ae.fit(clean)
+
+        # 3. Synthesize labeled fault + genuine weather episodes for Stage 4/5 (RF + SHAP)
+        synth_a = _synthesize_training_faults(clean, seed=101)
+        synth_b = _synthesize_training_faults(clean, seed=202)
+        train_df = pd.concat(
+            [clean.assign(is_anomaly=0, true_root_cause=RootCause.NORMAL.value), synth_a, synth_b],
+            ignore_index=True,
+        )
+
+        # Score synthetic episodes with LSTM Autoencoder so RF & SHAP see sequence errors
+        lstm_train_recon = self.lstm_ae.score(train_df)
+        x_train = extract_features(train_df, self.bounds, self.config, lstm_recon=lstm_train_recon)
+        y_bin = train_df["is_anomaly"].astype(int).to_numpy()
+        y_cause = train_df["true_root_cause"].astype(str).to_numpy()
+
+        self.fault_clf.fit(x_train, y_bin)
+        self.cause_clf.fit(x_train, y_cause)
+        self.explainer = SkyGuardExplainer(self.fault_clf, FEATURE_COLUMNS)
+
+        # 4. Fit per-parameter imputers (spatial+temporal and temporal-only fallback)
+        self._fit_imputers(clean, clean_base_feats)
+
+        self.is_fitted = True
+        return self
+
+    def _fit_imputers(self, clean_df: pd.DataFrame, clean_feats: pd.DataFrame) -> None:
+        base_time_cols = ["hour_sin", "hour_cos", "doy_sin", "doy_cos"]
+        has_neighbors = all(f"nbr_{c}_median" in clean_df.columns for c in CORE_PARAMETERS)
+
+        for col in CORE_PARAMETERS:
+            valid = clean_df[col].notna()
+            if has_neighbors:
+                spatial_x = pd.concat(
+                    [
+                        clean_feats.loc[valid, base_time_cols],
+                        clean_df.loc[valid, [f"nbr_{c}_median" for c in CORE_PARAMETERS]].ffill().bfill(),
+                    ],
+                    axis=1,
+                )
+                reg_sp = HistGradientBoostingRegressor(
+                    max_iter=100, max_depth=6, random_state=self.config.random_state
+                )
+                reg_sp.fit(spatial_x, clean_df.loc[valid, col].astype(float))
+                self._spatial_imputers[col] = reg_sp
+
+            # Single-station fallback imputer using cyclic time + 24h smoothed context
+            temp_x = clean_feats.loc[valid, [*base_time_cols]].copy()
+            temp_x["roll_mean_24h"] = clean_df[col].astype(float).rolling(24, min_periods=1).mean().loc[valid]
+            reg_tm = HistGradientBoostingRegressor(
+                max_iter=80, max_depth=5, random_state=self.config.random_state
+            )
+            reg_tm.fit(temp_x, clean_df.loc[valid, col].astype(float))
+            self._temporal_imputers[col] = reg_tm
+
+    def _iso_anomaly_prob(self, feats: pd.DataFrame) -> np.ndarray:
+        x_scaled = self.preprocessor.transform_scaler(feats[list(BASE_FEATURE_COLUMNS)])
+        raw = self.iso_forest.decision_function(x_scaled)
+        denom = max(1e-6, self._iso_high - self._iso_low)
+        norm = (self._iso_high - raw) / denom
+        return np.asarray(np.clip(norm, 0.0, 1.0), dtype=float)
+
+    def _impute_values(self, df: pd.DataFrame, feats: pd.DataFrame) -> dict[str, np.ndarray]:
+        base_time_cols = ["hour_sin", "hour_cos", "doy_sin", "doy_cos"]
+        has_neighbors = (
+            all(f"nbr_{c}_median" in df.columns for c in CORE_PARAMETERS)
+            and len(self._spatial_imputers) == len(CORE_PARAMETERS)
+        )
+        out: dict[str, np.ndarray] = {}
+        for col in CORE_PARAMETERS:
+            if has_neighbors and not df[[f"nbr_{c}_median" for c in CORE_PARAMETERS]].isna().any().any():
+                x_sp = pd.concat(
+                    [
+                        feats[base_time_cols],
+                        df[[f"nbr_{c}_median" for c in CORE_PARAMETERS]].astype(float),
+                    ],
+                    axis=1,
+                )
+                preds = self._spatial_imputers[col].predict(x_sp)
+            else:
+                x_tm = feats[base_time_cols].copy()
+                safe_s = pd.to_numeric(df[col], errors="coerce").ffill().bfill().fillna(15.0 if col == "temp" else 1013.0 if col == "pres" else 70.0)
+                x_tm["roll_mean_24h"] = safe_s.rolling(24, min_periods=1).mean()
+                preds = self._temporal_imputers[col].predict(x_tm)
+
+            if col == "rhum":
+                preds = np.clip(preds, 1.0, 100.0)
+            out[col] = np.round(preds, 2)
+        return out
+
+    def predict_dataframe(
+        self,
+        df: pd.DataFrame,
+        compute_shap: bool = True,
+    ) -> pd.DataFrame:
+        """Run full hybrid detection, root-cause classification, XAI, and imputation."""
+        if not self.is_fitted:
+            raise RuntimeError("SkyGuardDetector must be fitted before calling predict_dataframe.")
+
+        work = df.copy().reset_index(drop=True)
+        lstm_recon = self.lstm_ae.score(work)
+        feats = extract_features(work, self.bounds, self.config, lstm_recon=lstm_recon)
+
+        p_ml = self.fault_clf.predict_proba(feats)[:, 1]
+        p_iso = self._iso_anomaly_prob(feats)
+        p_lstm = lstm_recon.anomaly_prob
+        cause_probs = self.cause_clf.predict_proba(feats)
+        cause_classes = self.cause_clf.classes_
+        imputed = self._impute_values(work, feats)
+
+        has_neighbors = all(f"nbr_{c}_median" in work.columns for c in CORE_PARAMETERS)
+
+        is_anomalies: list[bool] = []
+        scores: list[float] = []
+        confidences: list[float] = []
+        severities: list[str] = []
+        root_causes: list[str] = []
+        probable_categories: list[str] = []
+        affected_params_list: list[list[str]] = []
+        reasons: list[str] = []
+        shap_texts: list[str] = []
+
+        # Precompute batch SHAP only for rows that exceed a candidate threshold if compute_shap=True
+        shap_matrix: np.ndarray | None = None
+        if compute_shap and self.explainer is not None:
+            candidate_mask = (
+                (p_ml >= 0.25)
+                | (feats["missing_flag"] > 0)
+                | (feats["sentinel_flag"] > 0)
+                | (feats["bounds_flag"] > 0)
+                | (feats["dew_point_flag"] > 0)
+            )
+            if candidate_mask.any():
+                shap_matrix = np.zeros((len(work), len(FEATURE_COLUMNS)), dtype=float)
+                cand_idx = np.where(candidate_mask)[0]
+                shap_matrix[cand_idx] = self.explainer.explain_batch(feats.iloc[cand_idx])
+
+        for i in range(len(work)):
+            row_f = feats.iloc[i]
+            raw_row = work.iloc[i]
+            is_anom, hybrid_score, conf, sev, cause, reason = self._decide_row(
+                row_f=row_f,
+                ml_prob=float(p_ml[i]),
+                iso_prob=float(p_iso[i]),
+                lstm_prob=float(p_lstm[i]),
+                cause_probs=cause_probs[i],
+                cause_classes=cause_classes,
+                has_neighbors=has_neighbors,
+            )
+            affected = (
+                self._infer_affected_parameters(raw_row, row_f, cause)
+                if is_anom
+                else []
+            )
+            prob_cat = to_canonical_category(cause, bounds_violated=bool(row_f["bounds_flag"] > 0.5))
+
+            if is_anom and shap_matrix is not None:
+                row_shap = shap_matrix[i]
+                top_idx = np.argsort(np.abs(row_shap))[::-1][:3]
+                shap_str = "; ".join(
+                    f"{FEATURE_COLUMNS[int(j)]}={float(row_f.iloc[int(j)]):.2f} (SHAP {row_shap[int(j)]:+.3f})"
+                    for j in top_idx
+                )
+            else:
+                shap_str = ""
+
+            is_anomalies.append(is_anom)
+            scores.append(round(float(np.clip(hybrid_score, 0.0, 1.0)), 4))
+            confidences.append(round(float(np.clip(conf, 0.0, 1.0)), 4))
+            severities.append(sev.value)
+            root_causes.append(cause.value)
+            probable_categories.append(prob_cat.value)
+            affected_params_list.append(affected)
+            reasons.append(reason)
+            shap_texts.append(shap_str)
+
+        out = work.copy()
+        out["is_anomaly_pred"] = is_anomalies
+        out["anomaly_score"] = scores
+        out["iso_score"] = np.round(p_iso, 4)
+        out["lstm_score"] = np.round(p_lstm, 4)
+        out["lstm_recon_mse"] = np.round(lstm_recon.recon_mse, 4)
+        out["confidence"] = confidences
+        out["severity"] = severities
+        out["root_cause_pred"] = root_causes
+        out["probable_category"] = probable_categories
+        out["affected_parameters"] = affected_params_list
+        out["model_version"] = MODEL_VERSION
+        out["reason"] = reasons
+        out["shap_explanation"] = shap_texts
+        out["imputed_temp"] = imputed["temp"]
+        out["imputed_pres"] = imputed["pres"]
+        out["imputed_rhum"] = imputed["rhum"]
+        out["sentinel_flag"] = feats["sentinel_flag"].to_numpy()
+        out["bounds_flag"] = feats["bounds_flag"].to_numpy()
+        return out
+
+    def predict_multi_station(
+        self,
+        station_frames: dict[str, pd.DataFrame],
+        compute_shap: bool = True,
+    ) -> dict[str, pd.DataFrame]:
+        """Run per-station inference while preserving station grouping (F-17 / T-17)."""
+        return {
+            sid: self.predict_dataframe(frame, compute_shap=compute_shap)
+            for sid, frame in station_frames.items()
+        }
+
+    def _impute_last_row(self, work: pd.DataFrame, last_feats: pd.DataFrame) -> dict[str, float]:
+        """Impute only the final observation row using spatial or 24h temporal fallback."""
+        base_time_cols = ["hour_sin", "hour_cos", "doy_sin", "doy_cos"]
+        has_neighbors = (
+            all(f"nbr_{c}_median" in work.columns for c in CORE_PARAMETERS)
+            and len(self._spatial_imputers) == len(CORE_PARAMETERS)
+        )
+        last_row_df = work.iloc[[-1]]
+        out: dict[str, float] = {}
+        for col in CORE_PARAMETERS:
+            if (
+                has_neighbors
+                and not last_row_df[[f"nbr_{c}_median" for c in CORE_PARAMETERS]].isna().any().any()
+            ):
+                x_sp = pd.concat(
+                    [
+                        last_feats[base_time_cols].reset_index(drop=True),
+                        last_row_df[[f"nbr_{c}_median" for c in CORE_PARAMETERS]].astype(float).reset_index(drop=True),
+                    ],
+                    axis=1,
+                )
+                pred_val = float(self._spatial_imputers[col].predict(x_sp)[0])
+            else:
+                x_tm = last_feats[base_time_cols].copy().reset_index(drop=True)
+                fallback = 15.0 if col == "temp" else 1013.0 if col == "pres" else 70.0
+                safe_tail = (
+                    pd.to_numeric(work[col].tail(24), errors="coerce")
+                    .ffill()
+                    .bfill()
+                    .fillna(fallback)
+                )
+                x_tm["roll_mean_24h"] = float(safe_tail.mean())
+                pred_val = float(self._temporal_imputers[col].predict(x_tm)[0])
+            if col == "rhum":
+                pred_val = float(np.clip(pred_val, 1.0, 100.0))
+            out[col] = round(pred_val, 2)
+        return out
+
+    def predict_last_row(
+        self,
+        window_df: pd.DataFrame,
+        compute_shap_on_alert: bool = True,
+    ) -> DetectionResult:
+        """Fast single-observation inference on the latest row of a sliding window."""
+        if not self.is_fitted:
+            raise RuntimeError("SkyGuardDetector must be fitted before calling predict_last_row.")
+
+        work = window_df.reset_index(drop=True)
+        lstm_recon = self.lstm_ae.score_last(work)
+        feats = extract_features(work, self.bounds, self.config, lstm_recon=None)
+        last_feats = feats.iloc[[-1]].copy()
+        last_feats["lstm_recon_mse"] = float(lstm_recon.recon_mse[0])
+        last_feats["lstm_temp_err"] = float(lstm_recon.temp_err[0])
+        last_feats["lstm_pres_err"] = float(lstm_recon.pres_err[0])
+        last_feats["lstm_rhum_err"] = float(lstm_recon.rhum_err[0])
+        row_f = last_feats.iloc[0]
+
+        ml_prob = float(self.fault_clf.predict_proba(last_feats)[0, 1])
+        iso_prob = float(self._iso_anomaly_prob(last_feats)[0])
+        lstm_prob = float(lstm_recon.anomaly_prob[0])
+        cause_probs = self.cause_clf.predict_proba(last_feats)[0]
+        has_neighbors = all(f"nbr_{c}_median" in work.columns for c in CORE_PARAMETERS)
+
+        is_anom, hybrid_score, conf, sev, cause, reason = self._decide_row(
+            row_f=row_f,
+            ml_prob=ml_prob,
+            iso_prob=iso_prob,
+            lstm_prob=lstm_prob,
+            cause_probs=cause_probs,
+            cause_classes=self.cause_clf.classes_,
+            has_neighbors=has_neighbors,
+        )
+
+        imputed = self._impute_last_row(work, last_feats)
+
+        top_contribs: list[FeatureContribution] = []
+        shap_str = ""
+        if is_anom and compute_shap_on_alert and self.explainer is not None:
+            top_contribs = self.explainer.explain_row(last_feats, top_k=5)
+            shap_str = self.explainer.format_explanation(top_contribs)
+
+        last_raw = work.iloc[-1]
+        affected = self._infer_affected_parameters(last_raw, row_f, cause) if is_anom else []
+        prob_cat = to_canonical_category(cause, bounds_violated=bool(row_f["bounds_flag"] > 0.5))
+        return DetectionResult(
+            timestamp=str(last_raw["time"]),
+            station=str(last_raw.get("station", "10637")),
+            temp=None if pd.isna(last_raw["temp"]) else float(last_raw["temp"]),
+            pres=None if pd.isna(last_raw["pres"]) else float(last_raw["pres"]),
+            rhum=None if pd.isna(last_raw["rhum"]) else float(last_raw["rhum"]),
+            is_anomaly=is_anom,
+            anomaly_score=round(float(np.clip(hybrid_score, 0.0, 1.0)), 4),
+            confidence=round(float(np.clip(conf, 0.0, 1.0)), 4),
+            severity=sev,
+            root_cause=cause,
+            reason=reason,
+            shap_explanation=shap_str,
+            top_features=tuple(top_contribs),
+            imputed_temp=imputed["temp"],
+            imputed_pres=imputed["pres"],
+            imputed_rhum=imputed["rhum"],
+            probable_category=prob_cat,
+            affected_parameters=tuple(affected),
+            model_version=MODEL_VERSION,
+            pres_roc_3h=round(float(row_f["pres_roc_3h"]), 2),
+            temp_roc_1h=round(float(row_f["temp_roc_1h"]), 2),
+        )
+
+    def _infer_affected_parameters(
+        self,
+        raw_row: pd.Series,
+        row_f: pd.Series,
+        cause: RootCause,
+    ) -> list[str]:
+        """Identify which meteorological parameter(s) drove an alert."""
+        affected: list[str] = []
+        for col in CORE_PARAMETERS:
+            canon = CANONICAL_PARAMETER_NAMES[col]
+            val = raw_row.get(col)
+            if pd.isna(val) or float(val) in self.config.sentinel_values:
+                affected.append(canon)
+                continue
+            fval = float(val)
+            out_bound = (
+                (col == "temp" and (fval < self.bounds.temp_min_c or fval > self.bounds.temp_max_c))
+                or (col == "pres" and (fval < self.bounds.pres_min_hpa or fval > self.bounds.pres_max_hpa))
+                or (col == "rhum" and (fval < self.bounds.rhum_min_pct or fval > self.bounds.rhum_max_pct))
+            )
+            roc_high = (
+                (col == "temp" and abs(float(row_f["temp_roc_1h"])) > self.bounds.max_temp_roc_c_per_hr * 0.7)
+                or (col == "pres" and abs(float(row_f["pres_roc_1h"])) > self.bounds.max_pres_roc_hpa_per_hr * 0.7)
+                or (col == "rhum" and abs(float(row_f["rhum_roc_1h"])) > self.bounds.max_rhum_roc_pct_per_hr * 0.7)
+            )
+            frozen_col = (
+                cause == RootCause.FROZEN_SENSOR
+                and float(row_f[f"{col}_frozen_streak"]) >= self.config.frozen_min_streak + 1
+            )
+            spatial_high = (
+                (col == "temp" and abs(float(row_f["temp_spatial_diff"])) >= 4.0)
+                or (col == "pres" and abs(float(row_f["pres_spatial_diff"])) >= 3.5)
+                or (col == "rhum" and abs(float(row_f["rhum_spatial_diff"])) >= 15.0)
+            )
+            lstm_col = float(row_f.get(f"lstm_{col}_err", 0.0)) > 0.35
+            if out_bound or roc_high or frozen_col or spatial_high or lstm_col:
+                affected.append(canon)
+
+        if not affected:
+            if cause == RootCause.MULTIVARIATE_FAULT:
+                return [CANONICAL_PARAMETER_NAMES["temp"], CANONICAL_PARAMETER_NAMES["rhum"]]
+            # Pick parameter with largest 24h z-score
+            best_col = max(CORE_PARAMETERS, key=lambda c: abs(float(row_f[f"{c}_z_24h"])))
+            affected.append(CANONICAL_PARAMETER_NAMES[best_col])
+        return affected
+
+    def _decide_row(
+        self,
+        row_f: pd.Series,
+        ml_prob: float,
+        iso_prob: float,
+        lstm_prob: float,
+        cause_probs: np.ndarray,
+        cause_classes: np.ndarray,
+        has_neighbors: bool,
+    ) -> tuple[bool, float, float, Severity, RootCause, str]:
+        """Shared per-row physical, spatial, and ML fusion decision engine."""
+        missing = row_f["missing_flag"] > 0.5
+        sentinel = row_f["sentinel_flag"] > 0.5
+        bounds_bad = row_f["bounds_flag"] > 0.5
+        roc_bad = row_f["roc_flag"] > 0.5
+        dew_bad = row_f["dew_point_flag"] > 0.5
+
+        t_cur = float(row_f["temp_spatial_diff"] - self._spatial_baseline_offset["temp"])
+        p_cur = float(row_f["pres_spatial_diff"] - self._spatial_baseline_offset["pres"])
+        r_cur = float(row_f["rhum_spatial_diff"] - self._spatial_baseline_offset["rhum"])
+
+        t_frozen = (
+            row_f["temp_frozen_streak"] >= self.config.frozen_min_streak + 1
+            and (row_f["nbr_temp_std_6h"] > 0.35 or abs(t_cur) >= 0.6 or row_f["temp_frozen_streak"] >= 11)
+        )
+        p_frozen = (
+            row_f["pres_frozen_streak"] >= self.config.frozen_min_streak + 1
+            and (row_f["nbr_pres_std_6h"] > 0.32 or abs(p_cur) >= 0.5 or row_f["pres_frozen_streak"] >= 10)
+        )
+        r_frozen = (
+            row_f["rhum_frozen_streak"] >= self.config.frozen_min_streak + 1
+            and (row_f["nbr_rhum_std_6h"] > 2.0 or abs(r_cur) >= 3.0 or row_f["rhum_frozen_streak"] >= 11)
+        )
+        all_frozen = (
+            row_f["temp_frozen_streak"] >= 5
+            and row_f["pres_frozen_streak"] >= 5
+            and row_f["rhum_frozen_streak"] >= 5
+        )
+        frozen_detected = bool(t_frozen or p_frozen or r_frozen or all_frozen)
+
+        t_drift = float(row_f["temp_drift_24h"] - self._spatial_baseline_offset["temp"])
+        p_drift = float(row_f["pres_drift_24h"] - self._spatial_baseline_offset["pres"])
+        r_drift = float(row_f["rhum_drift_24h"] - self._spatial_baseline_offset["rhum"])
+
+        t_drift_48 = float(row_f["temp_drift_48h"] - self._spatial_baseline_offset["temp"])
+        p_drift_48 = float(row_f["pres_drift_48h"] - self._spatial_baseline_offset["pres"])
+        r_drift_48 = float(row_f["rhum_drift_48h"] - self._spatial_baseline_offset["rhum"])
+
+        drift_temp_active = (
+            (abs(t_drift) >= self.config.drift_temp_bias_c * 0.80 or abs(t_drift_48) >= self.config.drift_temp_bias_c * 0.88)
+            and abs(t_cur) >= self.config.drift_temp_bias_c * 0.82
+            and (t_cur * t_drift > 0 or t_cur * t_drift_48 > 0)
+        )
+        drift_pres_active = (
+            (abs(p_drift) >= self.config.drift_pres_bias_hpa * 0.78 or abs(p_drift_48) >= self.config.drift_pres_bias_hpa * 0.85)
+            and abs(p_cur) >= self.config.drift_pres_bias_hpa * 0.80
+            and (p_cur * p_drift > 0 or p_cur * p_drift_48 > 0)
+        )
+        drift_rhum_active = (
+            (abs(r_drift) >= self.config.drift_rhum_bias_pct * 0.98 or abs(r_drift_48) >= self.config.drift_rhum_bias_pct)
+            and abs(r_cur) >= self.config.drift_rhum_bias_pct * 0.98
+            and (r_cur * r_drift > 0 or r_cur * r_drift_48 > 0)
+        )
+        drift_detected = bool(drift_temp_active or drift_pres_active or drift_rhum_active)
+
+        spatial_div = bool(
+            has_neighbors
+            and (
+                abs(t_cur) >= self.config.spatial_temp_diff_c
+                or abs(p_cur) >= self.config.spatial_pres_diff_hpa
+                or abs(r_cur) >= self.config.spatial_rhum_diff_pct
+            )
+        )
+        spatial_consistent = bool(
+            has_neighbors
+            and abs(t_cur) < 4.5
+            and abs(p_cur) < 3.8
+            and abs(r_cur) < 22.0
+            and not drift_detected
+        )
+
+        temporal_excursion = bool(
+            abs(row_f["temp_z_24h"]) >= 2.5
+            or abs(row_f["pres_z_24h"]) >= 2.5
+            or abs(row_f["temp_roc_1h"]) >= 4.0
+            or abs(row_f["pres_roc_1h"]) >= 2.5
+        )
+
+        hybrid_score = 0.56 * ml_prob + 0.22 * iso_prob + 0.22 * lstm_prob
+
+        if missing or sentinel:
+            is_anom = True
+            cause = RootCause.COMMUNICATION_ERROR
+            hybrid_score = max(hybrid_score, 0.99)
+            conf = 0.99
+            reason = "Missing telemetry (NaN) or datalogger sentinel error code detected."
+        elif bounds_bad:
+            is_anom = True
+            cause = RootCause.SENSOR_SPIKE
+            hybrid_score = max(hybrid_score, 0.96)
+            conf = 0.97
+            reason = (
+                f"WMO physical bounds violated (T={row_f['temp']:.1f} C, "
+                f"P={row_f['pres']:.1f} hPa, RH={row_f['rhum']:.1f}%)."
+            )
+        elif dew_bad:
+            is_anom = True
+            cause = RootCause.MULTIVARIATE_FAULT
+            hybrid_score = max(hybrid_score, 0.93)
+            conf = 0.95
+            reason = (
+                f"Thermodynamic inconsistency: Magnus dew point {row_f['dew_point_c']:.1f} C "
+                f"exceeds physical envelope for T={row_f['temp']:.1f} C, RH={row_f['rhum']:.1f}%."
+            )
+        elif frozen_detected:
+            is_anom = True
+            cause = RootCause.FROZEN_SENSOR
+            hybrid_score = max(hybrid_score, 0.88)
+            conf = min(
+                0.98,
+                0.78 + 0.02 * max(row_f["temp_frozen_streak"], row_f["pres_frozen_streak"], row_f["rhum_frozen_streak"]),
+            )
+            reason = "Constant sensor output sustained while neighboring stations report active atmospheric change."
+        elif spatial_consistent and temporal_excursion:
+            is_anom = False
+            cause = RootCause.GENUINE_WEATHER_EVENT
+            hybrid_score = min(hybrid_score, 0.35)
+            conf = 0.92
+            reason = "Significant weather transition synchronized across neighboring AWS stations; no sensor fault."
+        elif drift_detected and not roc_bad:
+            is_anom = True
+            cause = RootCause.CALIBRATION_DRIFT
+            hybrid_score = max(hybrid_score, 0.84)
+            conf = min(0.96, 0.74 + 0.04 * max(abs(t_drift), abs(p_drift), abs(r_drift) / 4.0))
+            reason = (
+                f"Sustained calibration drift bias vs. neighbor consensus "
+                f"(dT={t_drift:+.2f} C, dP={p_drift:+.2f} hPa, dRH={r_drift:+.1f}%)."
+            )
+        elif (not spatial_consistent and ml_prob >= self.config.anomaly_prob_threshold) or (roc_bad and spatial_div):
+            is_anom = True
+            excluded = {
+                RootCause.NORMAL.value,
+                RootCause.GENUINE_WEATHER_EVENT.value,
+                RootCause.COMMUNICATION_ERROR.value,
+                RootCause.FROZEN_SENSOR.value,
+            }
+            if not drift_detected:
+                excluded.add(RootCause.CALIBRATION_DRIFT.value)
+            best_cause = RootCause.MULTIVARIATE_FAULT
+            best_p = -1.0
+            for cname, cp in zip(cause_classes, cause_probs):
+                if cname not in excluded and cp > best_p:
+                    best_p = float(cp)
+                    best_cause = RootCause(cname)
+            if roc_bad and not spatial_consistent:
+                cause = (
+                    RootCause.SENSOR_SPIKE
+                    if abs(row_f["temp_roc_1h"]) > 10 or abs(row_f["pres_roc_1h"]) > 9 or abs(row_f["rhum_roc_1h"]) > 40
+                    else best_cause
+                )
+            else:
+                cause = best_cause
+            conf = min(0.98, max(0.55, 0.55 * ml_prob + 0.45 * max(best_p, iso_prob, lstm_prob)))
+            reason = (
+                f"Multivariate/spatial anomaly detected ({cause.value}): "
+                f"dT_nbr={t_cur:+.1f} C, dP_nbr={p_cur:+.1f} hPa, dRH_nbr={r_cur:+.1f}%."
+            )
+        else:
+            is_anom = False
+            cause = RootCause.GENUINE_WEATHER_EVENT if temporal_excursion and spatial_consistent else RootCause.NORMAL
+            hybrid_score = min(hybrid_score, 0.40) if spatial_consistent else hybrid_score
+            conf = float(np.clip(1.0 - hybrid_score, 0.55, 0.99))
+            reason = (
+                "Synchronized regional weather shift."
+                if cause == RootCause.GENUINE_WEATHER_EVENT
+                else "Normal atmospheric observation within temporal, physical, and spatial bounds."
+            )
+
+        sev = self._score_to_severity(is_anom, hybrid_score, cause)
+        return is_anom, hybrid_score, conf, sev, cause, reason
+
+    @staticmethod
+    def _score_to_severity(is_anomaly: bool, score: float, cause: RootCause) -> Severity:
+        if not is_anomaly:
+            return Severity.NONE
+        if cause == RootCause.COMMUNICATION_ERROR or score >= 0.90:
+            return Severity.CRITICAL
+        if score >= 0.75:
+            return Severity.HIGH
+        if score >= 0.58:
+            return Severity.MEDIUM
+        return Severity.LOW
+
+    def assess_sensor_health(
+        self,
+        predictions_df: pd.DataFrame,
+        station_id: str = "10637",
+        window_hours: int = 168,
+    ) -> SensorHealthReport:
+        """Compute per-sensor health scores and predictive maintenance recommendations."""
+        recent = predictions_df.tail(window_hours).copy()
+        feats = extract_features(recent, self.bounds, self.config)
+
+        anom_rate = float(recent["is_anomaly_pred"].mean()) * 100.0 if len(recent) else 0.0
+
+        drift_est = {
+            "temp": round(float(feats["temp_drift_48h"].abs().max()), 2),
+            "pres": round(float(feats["pres_drift_48h"].abs().max()), 2),
+            "rhum": round(float(feats["rhum_drift_48h"].abs().max()), 2),
+        }
+
+        comm_count = int((recent["root_cause_pred"] == RootCause.COMMUNICATION_ERROR.value).sum())
+        frozen_max = {
+            "temp": int(feats["temp_frozen_streak"].max()),
+            "pres": int(feats["pres_frozen_streak"].max()),
+            "rhum": int(feats["rhum_frozen_streak"].max()),
+        }
+
+        param_scores: dict[str, float] = {}
+        param_statuses: dict[str, HealthStatus] = {}
+        actions: list[str] = []
+
+        thresholds = {"temp": 2.8, "pres": 4.0, "rhum": 12.0}
+        units = {"temp": "deg C", "pres": "hPa", "rhum": "%"}
+
+        for p in CORE_PARAMETERS:
+            drift_ratio = min(1.5, drift_est[p] / thresholds[p])
+            penalty = 35.0 * drift_ratio + 2.2 * anom_rate + (18.0 if frozen_max[p] >= 6 else 0.0) + min(25.0, comm_count * 4.0)
+            score = float(np.clip(100.0 - penalty, 5.0, 100.0))
+            param_scores[p] = round(score, 1)
+
+            if score >= 85.0:
+                status = HealthStatus.HEALTHY
+            elif score >= 65.0:
+                status = HealthStatus.DEGRADING
+            elif score >= 40.0:
+                status = HealthStatus.MAINTENANCE_REQUIRED
+            else:
+                status = HealthStatus.CRITICAL_FAULT
+            param_statuses[p] = status
+
+            if drift_est[p] >= thresholds[p] * 0.8:
+                actions.append(
+                    f"Recalibrate {p} sensor (48h spatial bias reached {drift_est[p]:.2f} {units[p]})."
+                )
+            if frozen_max[p] >= 6:
+                actions.append(
+                    f"Inspect {p} transducer/ADC bus (stuck constant reading for {frozen_max[p]}h)."
+                )
+
+        if comm_count > 0:
+            actions.append(
+                f"Check datalogger telemetry/power link ({comm_count} communication errors in last {len(recent)}h)."
+            )
+        if not actions:
+            actions.append("All sensors operating within WMO tolerances; continue routine monitoring.")
+
+        overall_score = round(float(np.mean(list(param_scores.values()))), 1)
+        if overall_score >= 85.0:
+            overall_status = HealthStatus.HEALTHY
+        elif overall_score >= 65.0:
+            overall_status = HealthStatus.DEGRADING
+        elif overall_score >= 40.0:
+            overall_status = HealthStatus.MAINTENANCE_REQUIRED
+        else:
+            overall_status = HealthStatus.CRITICAL_FAULT
+
+        return SensorHealthReport(
+            station=station_id,
+            overall_status=overall_status,
+            overall_score=overall_score,
+            parameter_scores=param_scores,
+            parameter_statuses=param_statuses,
+            drift_estimates=drift_est,
+            anomaly_rate_pct=round(anom_rate, 2),
+            maintenance_actions=tuple(actions),
+        )
