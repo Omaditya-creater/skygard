@@ -967,6 +967,17 @@ function safeBadgeClass(val) {
   return ['critical', 'high', 'medium', 'low', 'none', 'healthy', 'degrading'].includes(s) ? s : 'none';
 }
 
+async function safeJson(res) {
+  try {
+    return await res.json();
+  } catch (_e) {
+    return {};
+  }
+}
+
+let lastHealthObsRows = null;
+let healthChartsDirty = false;
+
 function setBoot(pct, msg) {
   document.getElementById('bootBarFill').style.width = pct + '%';
   document.getElementById('bootStatus').textContent = msg;
@@ -1016,13 +1027,22 @@ function showTab(id, btn) {
   btn.classList.add('active');
   if (id === 'tabHealth' && window.Plotly) {
     setTimeout(() => {
-      Plotly.Plots.resize('chartDiv');
-      Plotly.Plots.resize('phase3dDiv');
+      try {
+        if (healthChartsDirty && lastHealthObsRows) {
+          renderHealthCharts(lastHealthObsRows);
+          healthChartsDirty = false;
+        } else {
+          if (document.getElementById('chartDiv').data) Plotly.Plots.resize('chartDiv');
+          if (document.getElementById('phase3dDiv').data) Plotly.Plots.resize('phase3dDiv');
+        }
+      } catch (_e) {}
     }, 60);
   }
   if (id === 'tabEval' && window.Plotly && uploadVizState.data) {
     setTimeout(() => {
-      Plotly.Plots.resize('uploadChartDiv');
+      try {
+        if (document.getElementById('uploadChartDiv').data) Plotly.Plots.resize('uploadChartDiv');
+      } catch (_e) {}
     }, 60);
   }
 }
@@ -1316,7 +1336,7 @@ function initFallbackCanvas3D(container) {
     }
 
     const pts = projectStationsLocal();
-    const target = pts[0];
+    const target = pts.find(p => p.isTarget) || pts[0];
     const tp = proj(target.x, 2.2, target.z);
     pts.forEach(pt => {
       const base = proj(pt.x, 0, pt.z);
@@ -1350,23 +1370,32 @@ function initFallbackCanvas3D(container) {
 // ---------- App Data & Interaction ----------
 async function runScenario(scenario) {
   const sid = document.getElementById('activeStation').value || '10637';
-  const res = await fetch('/disaster/simulate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ scenario, station_id: sid })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    showToast('Simulation error: ' + data.error);
-    return;
+  const box = document.getElementById('obsResult');
+  try {
+    const res = await fetch('/disaster/simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenario, station_id: sid })
+    });
+    const data = await safeJson(res);
+    if (!res.ok) {
+      showToast('Simulation error: ' + (data.error || res.status));
+      return;
+    }
+    const tEl = document.getElementById('obsTemp');
+    const pEl = document.getElementById('obsPres');
+    const rEl = document.getElementById('obsRhum');
+    if (scenario === 'cyclone_landfall') { tEl.value = 26.8; pEl.value = 989.5; rEl.value = 94.0; }
+    else if (scenario === 'fake_heatwave_spike') { tEl.value = 55.0; pEl.value = 985.7; rEl.value = 96.0; }
+    else if (scenario === 'severe_heatwave') { tEl.value = 44.5; pEl.value = 1006.5; rEl.value = 42.0; }
+    else if (scenario === 'comm_blackout') { tEl.value = -999.9; pEl.value = 1011.0; rEl.value = -999.9; }
+    else { tEl.value = 20.4; pEl.value = 1014.2; rEl.value = 62.0; }
+    renderObservationOutcome(data, parseFloat(tEl.value), parseFloat(pEl.value), parseFloat(rEl.value));
+    await refreshAll(false, false, sid);
+  } catch (err) {
+    box.innerHTML = `<span class="badge critical">Simulation failed</span> ${escHtml(err)}`;
+    showToast('Simulation error: ' + err);
   }
-  if (scenario === 'cyclone_landfall') { obsTemp.value = 26.8; obsPres.value = 989.5; obsRhum.value = 94.0; }
-  else if (scenario === 'fake_heatwave_spike') { obsTemp.value = 55.0; obsPres.value = 985.7; obsRhum.value = 96.0; }
-  else if (scenario === 'severe_heatwave') { obsTemp.value = 44.5; obsPres.value = 1006.5; obsRhum.value = 42.0; }
-  else if (scenario === 'comm_blackout') { obsTemp.value = -999.9; obsPres.value = 1011.0; obsRhum.value = -999.9; }
-  else { obsTemp.value = 20.4; obsPres.value = 1014.2; obsRhum.value = 62.0; }
-  renderObservationOutcome(data, parseFloat(obsTemp.value), parseFloat(obsPres.value), parseFloat(obsRhum.value));
-  await refreshAll(false, false);
 }
 
 function renderObservationOutcome(data, tVal, pVal, rVal) {
@@ -1410,23 +1439,30 @@ async function submitObservation() {
     pressure_hpa: pVal,
     relative_humidity_pct: rVal
   };
-  const res = await fetch('/observations', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    const box = document.getElementById('obsResult');
-    box.innerHTML = `<span class="badge critical">Input error</span> ${escHtml(data.error)}`;
-    showToast('Validation error: ' + data.error);
-    return;
+  const box = document.getElementById('obsResult');
+  try {
+    const res = await fetch('/observations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await safeJson(res);
+    if (!res.ok) {
+      box.innerHTML = `<span class="badge critical">Input error</span> ${escHtml(data.error || res.status)}`;
+      showToast('Validation error: ' + (data.error || res.status));
+      return;
+    }
+    renderObservationOutcome(data, tVal, pVal, rVal);
+    await refreshAll(false, false, payload.station_id);
+  } catch (err) {
+    box.innerHTML = `<span class="badge critical">Request failed</span> ${escHtml(err)}`;
+    showToast('Submission failed: ' + err);
   }
-  renderObservationOutcome(data, tVal, pVal, rVal);
-  await refreshAll(false, false, payload.station_id);
 }
 
+let pubStreamActive = false;
 let pubStreamTimer = null;
+let pubInFlight = false;
 let pubStationIdx = 0;
 
 function onPublicClusterChange() {
@@ -1434,27 +1470,69 @@ function onPublicClusterChange() {
   pollPublicWeather(false, false);
 }
 
+function scheduleNextStreamTick() {
+  if (!pubStreamActive) return;
+  clearTimeout(pubStreamTimer);
+  pubStreamTimer = setTimeout(() => {
+    if (pubStreamActive) pollPublicWeather(false, true);
+  }, 5000);
+}
+
 function togglePublicStream() {
   const btn = document.getElementById('btnAutoStream');
-  if (pubStreamTimer) {
-    clearInterval(pubStreamTimer);
+  if (pubStreamActive) {
+    pubStreamActive = false;
+    clearTimeout(pubStreamTimer);
     pubStreamTimer = null;
     btn.textContent = 'Auto-stream (5s): Off';
     btn.classList.remove('ok');
     btn.classList.add('secondary');
     showToast('Live public API stream stopped');
   } else {
+    pubStreamActive = true;
     pubStationIdx = 0;
     btn.textContent = 'Auto-stream (5s): Live';
     btn.classList.remove('secondary');
     btn.classList.add('ok');
-    pollPublicWeather(false, true);
-    pubStreamTimer = setInterval(() => pollPublicWeather(false, true), 5000);
     showToast('Live public API stream started (5s)');
+    pollPublicWeather(false, true);
   }
 }
 
+async function refreshLiveStreamState(activeSid) {
+  const safeFetch = (url) => fetch(url).catch(() => ({ ok: false, json: async () => ({}) }));
+  const [sRes, hRes] = await Promise.all([
+    safeFetch('/stations'),
+    activeSid ? safeFetch(`/stations/${encodeURIComponent(activeSid)}/health`) : Promise.resolve({ ok: false })
+  ]);
+  if (sRes.ok) {
+    const sData = await safeJson(sRes);
+    const sel = document.getElementById('activeStation');
+    sel.innerHTML = '';
+    let totalObs = 0, totalAnom = 0;
+    for (const st of (sData.stations || [])) {
+      totalObs += st.observation_count;
+      totalAnom += st.anomaly_count;
+      const opt = document.createElement('option');
+      opt.value = st.station_id;
+      opt.textContent = `Station ${st.station_id} (${st.observation_count} readings)`;
+      sel.appendChild(opt);
+    }
+    if (activeSid && [...sel.options].some(o => o.value === activeSid)) sel.value = activeSid;
+    animateNumber(document.getElementById('kpiObs'), totalObs, '', 0);
+    document.getElementById('kpiAlerts').textContent = `${totalAnom} anomalies detected across network`;
+  }
+  if (hRes.ok) {
+    const h = await safeJson(hRes);
+    applyStationHealthUi(h);
+  }
+  healthChartsDirty = true;
+  try { await loadAlerts(); } catch (_e) {}
+}
+
 async function pollPublicWeather(injectFault = false, advanceStation = false) {
+  if (pubInFlight) return;
+  pubInFlight = true;
   const btn = document.getElementById('btnPollPublic');
   const meta = document.getElementById('pubStreamMeta');
   const latBadge = document.getElementById('pubLatencyBadge');
@@ -1467,7 +1545,7 @@ async function pollPublicWeather(injectFault = false, advanceStation = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cluster_id: clusterId, inject_fault: injectFault, station_index: reqIdx })
     });
-    const data = await res.json();
+    const data = await safeJson(res);
     if (!res.ok) {
       meta.textContent = data.error || 'Public API unavailable';
       showToast(data.error || 'Public Weather API error');
@@ -1494,11 +1572,13 @@ async function pollPublicWeather(injectFault = false, advanceStation = false) {
     const rs = data.realtime_stats || {};
     meta.textContent = `${data.provider} · Station ${data.station_id} · Fetch ${data.fetch_ms} ms · Detect ${data.latency_ms} ms`;
     latBadge.textContent = `Stream mean: ${rs.mean_latency_ms ?? data.latency_ms} ms · p95: ${rs.p95_latency_ms ?? data.latency_ms} ms (${rs.total_processed ?? 1} events)`;
-    await refreshAll(false, false, data.station_id);
+    await refreshLiveStreamState(data.station_id);
   } catch (err) {
     meta.textContent = 'Live poll error: ' + err;
   } finally {
     btn.disabled = false;
+    pubInFlight = false;
+    if (pubStreamActive) scheduleNextStreamTick();
   }
 }
 
@@ -1810,15 +1890,16 @@ async function uploadCsv() {
 }
 
 async function loadMetricsAndStations(preferredStationId = null) {
+  const safeFetch = (url) => fetch(url).catch(() => ({ ok: false, json: async () => ({}) }));
   const [mRes, sRes, eRes, metaRes] = await Promise.all([
-    fetch('/metrics'),
-    fetch('/stations'),
-    fetch('/esp32/info'),
-    fetch('/stations/metadata')
+    safeFetch('/metrics'),
+    safeFetch('/stations'),
+    safeFetch('/esp32/info'),
+    safeFetch('/stations/metadata')
   ]);
-  const mData = await mRes.json();
-  const sData = await sRes.json();
-  const eData = await eRes.json();
+  const mData = mRes.ok ? await safeJson(mRes) : {};
+  const sData = sRes.ok ? await safeJson(sRes) : {};
+  const eData = eRes.ok ? await safeJson(eRes) : {};
   if (metaRes.ok && !sceneState.livePublicCluster) {
     const metaJson = await metaRes.json();
     if (metaJson.stations && metaJson.stations.length) {
@@ -1884,6 +1965,93 @@ async function loadMetricsAndStations(preferredStationId = null) {
   document.getElementById('kpiAlerts').textContent = `${totalAnom} anomalies detected across network`;
 }
 
+function applyStationHealthUi(h) {
+  if (!h || h.overall_score === undefined) return;
+  const cls = h.overall_status === 'HEALTHY' ? 'healthy' : 'degrading';
+  document.getElementById('kpiHealth').innerHTML = `${escHtml(h.overall_score)}% <span class="badge ${cls}">${escHtml(h.overall_status)}</span>`;
+  const ps = h.parameter_scores || {};
+  document.getElementById('kpiHealthParams').textContent = `Temp ${ps.temp}% · Pres ${ps.pres}% · Hum ${ps.rhum}%`;
+
+  const names = { temp: 'Temperature sensor (°C)', pres: 'Pressure sensor (hPa)', rhum: 'Humidity sensor (%)' };
+  document.getElementById('healthCards').innerHTML = ['temp', 'pres', 'rhum'].map(k => {
+    const sc = Number(ps[k]) || 0;
+    const color = sc >= 85 ? '#4cc38a' : sc >= 65 ? '#eab308' : '#e5484d';
+    const st = (h.parameter_statuses || {})[k] || 'HEALTHY';
+    return `<div class="card">
+      <div class="kpi-lbl">${names[k]}</div>
+      <div class="kpi-val">${sc}% <span class="badge ${st === 'HEALTHY' ? 'healthy' : 'degrading'}">${escHtml(st)}</span></div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(0, Math.min(100, sc))}%; background-color:${color};"></div></div>
+    </div>`;
+  }).join('');
+  document.getElementById('maintList').innerHTML = (h.maintenance_actions || []).map(a => `<li>${escHtml(a)}</li>`).join('');
+}
+
+function renderHealthCharts(rows) {
+  if (!window.Plotly || !rows) return;
+  const ts = rows.map(r => r.timestamp);
+  const normRows = rows.filter(r => !r.is_anomaly && r.temperature_c !== null && r.pressure_hpa !== null && r.relative_humidity_pct !== null);
+  const anomRows = rows.filter(r => r.is_anomaly);
+
+  Plotly.newPlot('chartDiv', [
+    { x: ts, y: rows.map(r => r.temperature_c), name: 'Temp (°C)', type: 'scatter', mode: 'lines', line: { color: '#38bdf8', width: 1.6 } },
+    { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c), name: 'Flagged', type: 'scatter', mode: 'markers', marker: { color: '#e5484d', size: 8, symbol: 'diamond' } },
+    { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.imputed_temperature_c), name: 'Corrected', type: 'scatter', mode: 'markers', marker: { color: '#4cc38a', size: 7 } },
+    { x: ts, y: rows.map(r => r.pressure_hpa), name: 'Pressure (hPa)', yaxis: 'y2', type: 'scatter', mode: 'lines', line: { color: '#a3a9b8', width: 1.2 }, visible: 'legendonly' },
+    { x: ts, y: rows.map(r => r.relative_humidity_pct), name: 'Humidity (%)', yaxis: 'y3', type: 'scatter', mode: 'lines', line: { color: '#2dd4bf', width: 1.2 }, visible: 'legendonly' }
+  ], {
+    paper_bgcolor: 'rgba(0,0,0,0)',
+    plot_bgcolor: '#07080d',
+    font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
+    margin: { t: 24, l: 50, r: 20, b: 36 },
+    legend: { orientation: 'h', y: 1.12, font: { color: '#eef0f5' } },
+    xaxis: { gridcolor: 'rgba(238,240,245,0.06)' },
+    yaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.06)' },
+    yaxis2: { title: 'Pressure (hPa)', overlaying: 'y', side: 'right', showgrid: false },
+    yaxis3: { title: 'Humidity (%)', overlaying: 'y', side: 'right', showgrid: false }
+  }, { responsive: true });
+
+  Plotly.newPlot('phase3dDiv', [
+    {
+      x: normRows.map(r => r.temperature_c),
+      y: normRows.map(r => r.pressure_hpa),
+      z: normRows.map(r => r.relative_humidity_pct),
+      mode: 'markers',
+      type: 'scatter3d',
+      name: 'Normal observations',
+      marker: { size: 3.0, color: '#38bdf8', opacity: 0.55 }
+    },
+    {
+      x: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c),
+      y: anomRows.map(r => r.pressure_hpa ?? r.imputed_pressure_hpa),
+      z: anomRows.map(r => r.relative_humidity_pct ?? r.imputed_relative_humidity_pct),
+      text: anomRows.map(r => `${r.probable_category}: ${r.explanation}`),
+      mode: 'markers',
+      type: 'scatter3d',
+      name: 'Detected anomalies',
+      marker: { size: 6.0, color: '#e5484d', symbol: 'diamond', opacity: 0.95 }
+    },
+    {
+      x: anomRows.map(r => r.imputed_temperature_c),
+      y: anomRows.map(r => r.imputed_pressure_hpa),
+      z: anomRows.map(r => r.imputed_relative_humidity_pct),
+      mode: 'markers',
+      type: 'scatter3d',
+      name: 'Self-healed estimates',
+      marker: { size: 4.5, color: '#4cc38a', opacity: 0.85 }
+    }
+  ], {
+    paper_bgcolor: 'rgba(0,0,0,0)',
+    font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
+    margin: { t: 10, l: 0, r: 0, b: 10 },
+    legend: { orientation: 'h', y: 1.04, font: { color: '#eef0f5' } },
+    scene: {
+      xaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' },
+      yaxis: { title: 'Pressure (hPa)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' },
+      zaxis: { title: 'Humidity (%)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' }
+    }
+  }, { responsive: true });
+}
+
 async function refreshStationView(update3d = true) {
   const sid = document.getElementById('activeStation').value;
   if (!sid) return;
@@ -1897,32 +2065,17 @@ async function refreshStationView(update3d = true) {
     safeFetch(`/disaster/status?station_id=${encodeURIComponent(sid)}`)
   ]);
   if (dRes.ok && update3d) {
-    const dData = await dRes.json();
+    const dData = await safeJson(dRes);
     updateDisasterBanner(dData);
   }
   if (hRes.ok) {
-    const h = await hRes.json();
-    const cls = h.overall_status === 'HEALTHY' ? 'healthy' : 'degrading';
-    document.getElementById('kpiHealth').innerHTML = `${escHtml(h.overall_score)}% <span class="badge ${cls}">${escHtml(h.overall_status)}</span>`;
-    const ps = h.parameter_scores || {};
-    document.getElementById('kpiHealthParams').textContent = `Temp ${ps.temp}% · Pres ${ps.pres}% · Hum ${ps.rhum}%`;
-
-    const names = { temp: 'Temperature sensor (°C)', pres: 'Pressure sensor (hPa)', rhum: 'Humidity sensor (%)' };
-    document.getElementById('healthCards').innerHTML = ['temp', 'pres', 'rhum'].map(k => {
-      const sc = Number(ps[k]) || 0;
-      const color = sc >= 85 ? '#4cc38a' : sc >= 65 ? '#eab308' : '#e5484d';
-      const st = (h.parameter_statuses || {})[k] || 'HEALTHY';
-      return `<div class="card">
-        <div class="kpi-lbl">${names[k]}</div>
-        <div class="kpi-val">${sc}% <span class="badge ${st === 'HEALTHY' ? 'healthy' : 'degrading'}">${escHtml(st)}</span></div>
-        <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(0, Math.min(100, sc))}%; background-color:${color};"></div></div>
-      </div>`;
-    }).join('');
-    document.getElementById('maintList').innerHTML = (h.maintenance_actions || []).map(a => `<li>${escHtml(a)}</li>`).join('');
+    const h = await safeJson(hRes);
+    applyStationHealthUi(h);
   }
-  if (oRes.ok && window.Plotly) {
-    const oData = await oRes.json();
+  if (oRes.ok) {
+    const oData = await safeJson(oRes);
     const rows = oData.observations || [];
+    lastHealthObsRows = rows;
     if (rows.length && update3d) {
       const last = rows[rows.length - 1];
       set3DMode(
@@ -1930,68 +2083,12 @@ async function refreshStationView(update3d = true) {
         `T: ${last.temperature_c ?? '--'} °C · P: ${last.pressure_hpa ?? '--'} hPa · RH: ${last.relative_humidity_pct ?? '--'} %`
       );
     }
-    const ts = rows.map(r => r.timestamp);
-    const normRows = rows.filter(r => !r.is_anomaly && r.temperature_c !== null && r.pressure_hpa !== null && r.relative_humidity_pct !== null);
-    const anomRows = rows.filter(r => r.is_anomaly);
-
-    Plotly.newPlot('chartDiv', [
-      { x: ts, y: rows.map(r => r.temperature_c), name: 'Temp (°C)', type: 'scatter', mode: 'lines', line: { color: '#38bdf8', width: 1.6 } },
-      { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c), name: 'Flagged', type: 'scatter', mode: 'markers', marker: { color: '#e5484d', size: 8, symbol: 'diamond' } },
-      { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.imputed_temperature_c), name: 'Corrected', type: 'scatter', mode: 'markers', marker: { color: '#4cc38a', size: 7 } },
-      { x: ts, y: rows.map(r => r.pressure_hpa), name: 'Pressure (hPa)', yaxis: 'y2', type: 'scatter', mode: 'lines', line: { color: '#a3a9b8', width: 1.2 }, visible: 'legendonly' },
-      { x: ts, y: rows.map(r => r.relative_humidity_pct), name: 'Humidity (%)', yaxis: 'y3', type: 'scatter', mode: 'lines', line: { color: '#2dd4bf', width: 1.2 }, visible: 'legendonly' }
-    ], {
-      paper_bgcolor: 'rgba(0,0,0,0)',
-      plot_bgcolor: '#07080d',
-      font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
-      margin: { t: 24, l: 50, r: 20, b: 36 },
-      legend: { orientation: 'h', y: 1.12, font: { color: '#eef0f5' } },
-      xaxis: { gridcolor: 'rgba(238,240,245,0.06)' },
-      yaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.06)' },
-      yaxis2: { title: 'Pressure (hPa)', overlaying: 'y', side: 'right', showgrid: false },
-      yaxis3: { title: 'Humidity (%)', overlaying: 'y', side: 'right', showgrid: false }
-    }, { responsive: true });
-
-    Plotly.newPlot('phase3dDiv', [
-      {
-        x: normRows.map(r => r.temperature_c),
-        y: normRows.map(r => r.pressure_hpa),
-        z: normRows.map(r => r.relative_humidity_pct),
-        mode: 'markers',
-        type: 'scatter3d',
-        name: 'Normal observations',
-        marker: { size: 3.0, color: '#38bdf8', opacity: 0.55 }
-      },
-      {
-        x: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c),
-        y: anomRows.map(r => r.pressure_hpa ?? r.imputed_pressure_hpa),
-        z: anomRows.map(r => r.relative_humidity_pct ?? r.imputed_relative_humidity_pct),
-        text: anomRows.map(r => `${r.probable_category}: ${r.explanation}`),
-        mode: 'markers',
-        type: 'scatter3d',
-        name: 'Detected anomalies',
-        marker: { size: 6.0, color: '#e5484d', symbol: 'diamond', opacity: 0.95 }
-      },
-      {
-        x: anomRows.map(r => r.imputed_temperature_c),
-        y: anomRows.map(r => r.imputed_pressure_hpa),
-        z: anomRows.map(r => r.imputed_relative_humidity_pct),
-        mode: 'markers',
-        type: 'scatter3d',
-        name: 'Self-healed estimates',
-        marker: { size: 4.5, color: '#4cc38a', opacity: 0.85 }
-      }
-    ], {
-      paper_bgcolor: 'rgba(0,0,0,0)',
-      font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
-      margin: { t: 10, l: 0, r: 0, b: 10 },
-      legend: { orientation: 'h', y: 1.04, font: { color: '#eef0f5' } },
-      scene: {
-        xaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' },
-        yaxis: { title: 'Pressure (hPa)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' },
-        zaxis: { title: 'Humidity (%)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' }
-      }
-    }, { responsive: true });
+    if (document.getElementById('tabHealth').classList.contains('active') && window.Plotly) {
+      renderHealthCharts(rows);
+      healthChartsDirty = false;
+    } else {
+      healthChartsDirty = true;
+    }
   }
 }
 
@@ -2003,7 +2100,8 @@ async function loadAlerts() {
   if (st) p.set('status', st);
   p.set('limit', '50');
   const res = await fetch('/alerts?' + p.toString());
-  const data = await res.json();
+  if (!res.ok) return;
+  const data = await safeJson(res);
   const tbody = document.getElementById('alertsBody');
   tbody.innerHTML = '';
   for (const a of (data.alerts || [])) {
@@ -2029,13 +2127,22 @@ async function loadAlerts() {
 }
 
 async function updateAlert(id, status) {
-  await fetch('/alerts/' + id, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status, operator_note: 'Updated in SkyGuard AI' })
-  });
-  showToast(`Alert #${id} marked ${status}`);
-  await loadAlerts();
+  try {
+    const res = await fetch('/alerts/' + id, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status, operator_note: 'Updated in SkyGuard AI' })
+    });
+    const data = await safeJson(res);
+    if (!res.ok) {
+      showToast('Alert update error: ' + (data.error || res.status));
+      return;
+    }
+    showToast(`Alert #${id} marked ${status}`);
+    await loadAlerts();
+  } catch (err) {
+    showToast('Alert update failed: ' + err);
+  }
 }
 
 function exportCsv() {

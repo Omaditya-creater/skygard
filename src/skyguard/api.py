@@ -336,6 +336,7 @@ class SkyGuardService:
         cluster_id: str = "default",
         inject_fault: bool = False,
         station_index: int = 0,
+        allow_local_fallback: bool = True,
         opener: Any = None,
     ) -> dict[str, Any]:
         """Fetch live readings from public-apis Weather providers and run real-time detection."""
@@ -344,6 +345,7 @@ class SkyGuardService:
             project_root=self.project_root,
             opener=opener,
             target_index=station_index,
+            allow_local_fallback=allow_local_fallback,
         )
         idx = int(batch.get("target_index", 0))
         target_payload = dict(batch["target_payload"])
@@ -630,6 +632,7 @@ def dispatch_request(
                 obj = json.loads(body.decode("utf-8")) if body else {}
                 cluster_id = str(obj.get("cluster_id", "default"))
                 inject_fault = bool(obj.get("inject_fault", False))
+                allow_fallback = bool(obj.get("allow_local_fallback", True))
                 try:
                     station_index = int(obj.get("station_index", 0))
                 except (TypeError, ValueError):
@@ -641,6 +644,7 @@ def dispatch_request(
                             cluster_id=cluster_id,
                             inject_fault=inject_fault,
                             station_index=station_index,
+                            allow_local_fallback=allow_fallback,
                         ),
                     )
                 except OSError as exc:

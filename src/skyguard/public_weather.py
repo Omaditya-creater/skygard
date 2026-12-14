@@ -245,12 +245,52 @@ def fetch_met_norway_network(
         return [fut.result() for fut in futures]
 
 
+CLUSTER_CLIMATE_BASELINES: dict[str, tuple[float, float, float]] = {
+    "default": (14.5, 1014.0, 68.0),
+    "bhubaneswar_cyclone": (27.8, 1008.6, 74.0),
+    "delhi_heatwave": (24.2, 1013.4, 52.0),
+    "mumbai_monsoon": (28.4, 1009.2, 78.0),
+    "chennai_coast": (29.1, 1010.5, 76.0),
+}
+
+
+def _build_local_synoptic_readings(
+    cluster_id: str,
+    stations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Generate smooth, spatially coherent synoptic fallback readings when public APIs are offline/rate-limited."""
+    base_t, base_p, base_rh = CLUSTER_CLIMATE_BASELINES.get(cluster_id, CLUSTER_CLIMATE_BASELINES["default"])
+    now = datetime.now(UTC)
+    phase = 2.0 * np.pi * (now.hour + now.minute / 60.0) / 24.0
+    diurnal_t = 3.2 * float(np.sin(phase - 1.2))
+    diurnal_p = 1.2 * float(np.cos(phase))
+    diurnal_rh = -7.5 * float(np.sin(phase - 1.2))
+    now_iso = now.isoformat()
+    readings: list[dict[str, Any]] = []
+    for idx, st in enumerate(stations):
+        offset = (idx - 2) * 0.25
+        readings.append(
+            {
+                "station_id": str(st["station_id"]),
+                "name": str(st.get("name", st["station_id"])),
+                "latitude": float(st["latitude"]),
+                "longitude": float(st["longitude"]),
+                "timestamp": now_iso,
+                "temperature_c": round(base_t + diurnal_t + offset, 2),
+                "pressure_hpa": round(base_p + diurnal_p + offset * 0.4, 2),
+                "relative_humidity_pct": round(float(np.clip(base_rh + diurnal_rh - offset * 1.1, 10.0, 98.0)), 2),
+            }
+        )
+    return readings
+
+
 def fetch_live_weather_network(
     cluster_id: str = "default",
     project_root: Path | None = None,
     opener: Callable[..., Any] | None = None,
     timeout_s: float = 6.0,
     target_index: int = 0,
+    allow_local_fallback: bool = False,
 ) -> dict[str, Any]:
     """Fetch live multi-station telemetry via public-apis providers and attach neighbor consensus."""
     label, stations = load_cluster_stations(cluster_id, project_root=project_root)
@@ -259,9 +299,15 @@ def fetch_live_weather_network(
     provider = "Open-Meteo (public-apis)"
     try:
         readings = fetch_open_meteo_batch(stations, opener=opener, timeout_s=timeout_s)
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError):
-        provider = "MET Norway (public-apis)"
-        readings = fetch_met_norway_network(stations, opener=opener, timeout_s=timeout_s)
+    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError, OSError):
+        try:
+            provider = "MET Norway (public-apis)"
+            readings = fetch_met_norway_network(stations, opener=opener, timeout_s=timeout_s)
+        except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError, OSError):
+            if not allow_local_fallback:
+                raise
+            provider = "Local Synoptic Relay (API offline fallback)"
+            readings = _build_local_synoptic_readings(cluster_id, stations)
 
     fetch_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     idx = target_index % len(readings)

@@ -709,3 +709,67 @@ def test_model_cache_roundtrip_and_version_guard(tmp_path: Path) -> None:
     bad_file = tmp_path / "bad.joblib"
     joblib.dump({"sklearn_version": "0.0.0", "model_version": "old", "detector": det}, bad_file)
     assert SkyGuardDetector.load_model_cache(bad_file) is None
+
+
+
+def test_public_weather_offline_relay_and_ui_stream_guards(tmp_path: Path) -> None:
+    """Verify offline public-stream fallback, fault injection cycling, and UI race guards."""
+    from typing import Any
+
+    from skyguard.public_weather import fetch_live_weather_network
+
+    def _failing_opener(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("Simulated upstream rate-limit or network outage")
+
+    net = fetch_live_weather_network(
+        cluster_id="bhubaneswar_cyclone",
+        opener=_failing_opener,
+        allow_local_fallback=True,
+    )
+    assert net["provider"] == "Local Synoptic Relay (API offline fallback)"
+    assert net["station_count"] == 5
+    stations = net["stations"]
+    assert len(stations) == 5
+    assert stations[0]["station_id"] == "IMD_BBSR"
+    assert "nbr_temp_median" in net["target_payload"]
+
+    idx = pd.date_range("2025-07-01T00:00:00+00:00", periods=240, freq="1h", tz="UTC")
+    hrs = np.arange(240, dtype=float)
+    base_df = pd.DataFrame(
+        {
+            "time": [ts.isoformat() for ts in idx],
+            "station": ["10637"] * 240,
+            "temp": 28.0 + 4.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+            "pres": 1009.0 + 1.5 * np.cos(2.0 * np.pi * hrs / 24.0),
+            "rhum": 55.0 - 8.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+        }
+    )
+    det = SkyGuardDetector().fit(base_df)
+    repo = SkyGuardRepository(tmp_path / "relay.db")
+    service = SkyGuardService(detector=det, repository=repo)
+
+    poll_res = service.poll_public_weather(
+        cluster_id="delhi_heatwave",
+        inject_fault=True,
+        station_index=1,
+        allow_local_fallback=True,
+        opener=_failing_opener,
+    )
+    assert poll_res["station_id"] == "IMD_PAL"
+    assert poll_res["is_anomaly"] is True
+    assert poll_res["provider"] == "Local Synoptic Relay (API offline fallback)"
+
+    code, ctype, html_bytes, _ = dispatch_request(service, "GET", "/")
+    assert code == 200
+    assert "text/html" in ctype
+    html = html_bytes.decode("utf-8")
+    for token in (
+        "pubInFlight",
+        "scheduleNextStreamTick",
+        "refreshLiveStreamState",
+        "renderHealthCharts",
+        "healthChartsDirty",
+        "safeJson",
+        "applyStationHealthUi",
+    ):
+        assert token in html
