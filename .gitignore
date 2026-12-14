@@ -16,11 +16,12 @@ dist/
 .env.*
 !.env.example
 
-# Runtime SQLite databases (auto-generated & seeded on startup)
+# Runtime SQLite databases & cached local model binaries (pre-warmed on cloud build)
 outputs/*.db
 outputs/*.db-wal
 outputs/*.db-shm
 outputs/*.sqlite*
+outputs/*.joblib
 
 # Large OS-specific offline wheelhouse binaries (rebuild via scripts/build_wheelhouse.py)
 wheels/*.whl

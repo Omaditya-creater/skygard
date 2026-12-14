@@ -744,12 +744,18 @@ def create_http_server(
 
 
 def build_default_service(project_root: Path) -> SkyGuardService:
-    """Create a ready-to-serve SkyGuardService fitted on clean data and pre-seeded if DB is empty."""
+    """Create a ready-to-serve SkyGuardService using cached model if compatible and pre-seeded DB."""
     cfg = RuntimeConfig.from_env(project_root)
     clean_csv = project_root / "dataset" / "processed" / "aws_target_clean_2025.csv"
     clean_df = pd.read_csv(clean_csv)
     train_slice = clean_df.iloc[: len(clean_df) // 2]
-    detector = SkyGuardDetector().fit(train_slice)
+
+    cache_path = project_root / "outputs" / "skyguard_model.joblib"
+    detector = SkyGuardDetector.load_model_cache(cache_path)
+    if detector is None:
+        detector = SkyGuardDetector().fit(train_slice)
+        detector.save_model_cache(cache_path)
+
     repo = SkyGuardRepository(cfg.db_path)
 
     dash_path = project_root / "outputs" / "skyguard_dashboard.html"

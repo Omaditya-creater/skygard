@@ -14,6 +14,7 @@ from typing import Any
 import pandas as pd
 
 from skyguard.config import VALID_ALERT_TRANSITIONS, AlertStatus
+from skyguard.preprocessing import parse_utc_timestamps
 
 
 @dataclass(frozen=True)
@@ -133,25 +134,28 @@ class SkyGuardRepository:
 
     def save_raw_observations(self, raw_df: pd.DataFrame, source_name: str = "upload.csv") -> int:
         """Persist raw observations immutably (INSERT OR IGNORE never overwrites existing raw rows)."""
+        if raw_df.empty:
+            return 0
         now_iso = datetime.now(UTC).isoformat()
-        rows: list[tuple[Any, ...]] = []
-        for _, r in raw_df.iterrows():
-            ts = str(pd.to_datetime(r.get("time", r.get("timestamp")), utc=True).isoformat())
-            sid = str(r.get("station", r.get("station_id")))
-            t = r.get("temp", r.get("temperature_c"))
-            p = r.get("pres", r.get("pressure_hpa"))
-            rh = r.get("rhum", r.get("relative_humidity_pct"))
-            rows.append(
-                (
-                    sid,
-                    ts,
-                    None if pd.isna(t) else float(t),
-                    None if pd.isna(p) else float(p),
-                    None if pd.isna(rh) else float(rh),
-                    source_name,
-                    now_iso,
-                )
+        time_col = raw_df["time"] if "time" in raw_df.columns else raw_df["timestamp"]
+        ts_list = [ts.isoformat() for ts in parse_utc_timestamps(time_col)]
+        sid_col = raw_df["station"] if "station" in raw_df.columns else raw_df["station_id"]
+        t_col = raw_df["temp"] if "temp" in raw_df.columns else raw_df["temperature_c"]
+        p_col = raw_df["pres"] if "pres" in raw_df.columns else raw_df["pressure_hpa"]
+        rh_col = raw_df["rhum"] if "rhum" in raw_df.columns else raw_df["relative_humidity_pct"]
+
+        rows: list[tuple[Any, ...]] = [
+            (
+                str(sid),
+                ts,
+                None if pd.isna(t) else float(t),
+                None if pd.isna(p) else float(p),
+                None if pd.isna(rh) else float(rh),
+                source_name,
+                now_iso,
             )
+            for ts, sid, t, p, rh in zip(ts_list, sid_col, t_col, p_col, rh_col, strict=False)
+        ]
         with self._connect() as conn:
             cur = conn.executemany(
                 """
@@ -165,13 +169,16 @@ class SkyGuardRepository:
 
     def save_detection_results(self, pred_df: pd.DataFrame, model_version: str) -> int:
         """Store processed quality flags, anomaly results, and alerts (leaving raw_observations untouched)."""
+        if pred_df.empty:
+            return 0
         now_iso = datetime.now(UTC).isoformat()
+        ts_list = [ts.isoformat() for ts in parse_utc_timestamps(pred_df["time"])]
         proc_rows: list[tuple[Any, ...]] = []
         anom_rows: list[tuple[Any, ...]] = []
         alert_rows: list[tuple[Any, ...]] = []
 
-        for _, r in pred_df.iterrows():
-            ts = str(pd.to_datetime(r["time"], utc=True).isoformat())
+        for idx, (_, r) in enumerate(pred_df.iterrows()):
+            ts = ts_list[idx]
             sid = str(r.get("station", "10637"))
             is_anom = bool(r["is_anomaly_pred"])
             affected = r.get("affected_parameters", "[]")

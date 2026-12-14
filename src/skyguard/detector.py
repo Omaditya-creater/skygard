@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -228,7 +229,7 @@ class SkyGuardDetector:
             min_samples_leaf=3,
             class_weight="balanced",
             random_state=self.config.random_state,
-            n_jobs=-1,
+            n_jobs=1,
         )
         self.cause_clf = RandomForestClassifier(
             n_estimators=120,
@@ -236,7 +237,7 @@ class SkyGuardDetector:
             min_samples_leaf=2,
             class_weight="balanced",
             random_state=self.config.random_state,
-            n_jobs=-1,
+            n_jobs=1,
         )
 
         self._iso_low: float = -0.15
@@ -246,6 +247,42 @@ class SkyGuardDetector:
         self._temporal_imputers: dict[str, HistGradientBoostingRegressor] = {}
         self.explainer: SkyGuardExplainer | None = None
         self.is_fitted: bool = False
+
+    def save_model_cache(self, cache_path: Path) -> None:
+        """Persist fitted detector tagged with scikit-learn and model versions for fast boot."""
+        import joblib
+        import sklearn
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "sklearn_version": str(sklearn.__version__),
+            "model_version": MODEL_VERSION,
+            "detector": self,
+        }
+        joblib.dump(payload, cache_path, compress=3)
+
+    @classmethod
+    def load_model_cache(cls, cache_path: Path) -> SkyGuardDetector | None:
+        """Load cached detector if file exists and matches runtime scikit-learn & model version."""
+        if not cache_path.exists():
+            return None
+        try:
+            import joblib
+            import sklearn
+
+            payload = joblib.load(cache_path)
+            det = payload.get("detector") if isinstance(payload, dict) else None
+            if (
+                isinstance(payload, dict)
+                and payload.get("sklearn_version") == str(sklearn.__version__)
+                and payload.get("model_version") == MODEL_VERSION
+                and isinstance(det, cls)
+                and det.is_fitted
+            ):
+                return det
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     def fit(self, clean_train_df: pd.DataFrame) -> SkyGuardDetector:
         """Fit IsolationForest, LSTM Autoencoder, supervised ML, SHAP, and imputers on clean data."""

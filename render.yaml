@@ -3,7 +3,7 @@ services:
     name: skyguard-ai
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python scripts/prewarm_cloud.py
     startCommand: python -u app.py --host 0.0.0.0 --no-browser
     healthCheckPath: /healthz
     envVars:
@@ -13,3 +13,7 @@ services:
         value: skyguard-hybrid-1.1.0
       - key: SKYGUARD_MAX_UPLOAD_MB
         value: "25"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"

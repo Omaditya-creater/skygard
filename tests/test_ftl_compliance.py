@@ -677,3 +677,35 @@ def test_cloud_healthz_and_head_requests(tmp_path: Path) -> None:
 
     c3, _, _, _ = dispatch_request(service, "HEAD", "/healthz")
     assert c3 == 200
+
+
+def test_model_cache_roundtrip_and_version_guard(tmp_path: Path) -> None:
+    """Verify SkyGuardDetector joblib cache roundtrip and version mismatch fallback."""
+    import joblib
+
+    idx = pd.date_range("2025-07-01T00:00:00+00:00", periods=240, freq="1h", tz="UTC")
+    hrs = np.arange(240, dtype=float)
+    base_df = pd.DataFrame(
+        {
+            "time": [ts.isoformat() for ts in idx],
+            "station": ["10637"] * 240,
+            "temp": 22.0 + 4.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+            "pres": 1013.0 + 1.5 * np.cos(2.0 * np.pi * hrs / 24.0),
+            "rhum": 60.0 - 8.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+        }
+    )
+    det = SkyGuardDetector().fit(base_df)
+    cache_file = tmp_path / "model.joblib"
+    det.save_model_cache(cache_file)
+    assert cache_file.exists()
+
+    loaded = SkyGuardDetector.load_model_cache(cache_file)
+    assert loaded is not None and loaded.is_fitted
+    p1 = det.predict_dataframe(base_df.tail(24), compute_shap=False)
+    p2 = loaded.predict_dataframe(base_df.tail(24), compute_shap=False)
+    assert np.allclose(p1["anomaly_score"], p2["anomaly_score"])
+
+    # Corrupt/mismatch version guard must return None cleanly
+    bad_file = tmp_path / "bad.joblib"
+    joblib.dump({"sklearn_version": "0.0.0", "model_version": "old", "detector": det}, bad_file)
+    assert SkyGuardDetector.load_model_cache(bad_file) is None
