@@ -599,3 +599,81 @@ def test_ecc_security_headers_query_bounds_xss_and_concurrency(tmp_path: Path) -
         results = list(pool.map(_ingest_one, range(12)))
     assert all(results)
     assert service.get_realtime_stats()["total_processed"] == 12
+
+
+def test_realtime_station_cycling_and_live_health_sync(tmp_path: Path) -> None:
+    """Verify station_index rotation updates distinct stations and computes live 1-row station health."""
+    import io
+    from contextlib import contextmanager
+
+    idx = pd.date_range("2025-07-01T00:00:00+00:00", periods=240, freq="1h", tz="UTC")
+    hrs = np.arange(240, dtype=float)
+    base_df = pd.DataFrame(
+        {
+            "time": [ts.isoformat() for ts in idx],
+            "station": ["10637"] * 240,
+            "temp": 22.0 + 4.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+            "pres": 1013.0 + 1.5 * np.cos(2.0 * np.pi * hrs / 24.0),
+            "rhum": 60.0 - 8.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+        }
+    )
+    detector = SkyGuardDetector().fit(base_df)
+    repo = SkyGuardRepository(tmp_path / "cycle_rt.db")
+    service = SkyGuardService(detector=detector, repository=repo)
+
+    @contextmanager
+    def _mock_open_meteo(req: object, timeout: float = 6.0):
+        payload = [
+            {"current": {"time": "2026-12-14T09:00", "temperature_2m": 26.0 + 0.3 * i, "surface_pressure": 1011.5, "relative_humidity_2m": 67.0}}
+            for i in range(5)
+        ]
+        yield io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    first = service.poll_public_weather("bhubaneswar_cyclone", station_index=0, opener=_mock_open_meteo)
+    second = service.poll_public_weather("bhubaneswar_cyclone", station_index=1, opener=_mock_open_meteo)
+    assert first["station_id"] == "IMD_BBSR"
+    assert second["station_id"] == "IMD_CTC"
+    assert second["station_count"] == 5
+
+    # Newly polled single-row station must compute valid health without crashing
+    c_hl, _, b_hl, _ = dispatch_request(service, "GET", "/stations/IMD_CTC/health")
+    assert c_hl == 200
+    hl = json.loads(b_hl.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+    assert hl["station_id"] == "IMD_CTC"
+    assert hl["overall_status"] == "HEALTHY"
+    assert hl["overall_score"] >= 85.0
+
+    c_ui, _, b_ui, _ = dispatch_request(service, "GET", "/")
+    assert c_ui == 200
+    html = b_ui.decode("utf-8")
+    assert "preferredStationId" in html
+    assert "onPublicClusterChange" in html
+    assert "pubStationIdx" in html
+
+
+def test_cloud_healthz_and_head_requests(tmp_path: Path) -> None:
+    """Verify /healthz and HEAD requests return 200 OK for cloud load balancers."""
+    idx = pd.date_range("2025-07-01T00:00:00+00:00", periods=240, freq="1h", tz="UTC")
+    hrs = np.arange(240, dtype=float)
+    base_df = pd.DataFrame(
+        {
+            "time": [ts.isoformat() for ts in idx],
+            "station": ["10637"] * 240,
+            "temp": 22.0 + 4.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+            "pres": 1013.0 + 1.5 * np.cos(2.0 * np.pi * hrs / 24.0),
+            "rhum": 60.0 - 8.0 * np.sin(2.0 * np.pi * hrs / 24.0),
+        }
+    )
+    detector = SkyGuardDetector().fit(base_df)
+    repo = SkyGuardRepository(tmp_path / "healthz.db")
+    service = SkyGuardService(detector=detector, repository=repo)
+
+    c1, _, b1, _ = dispatch_request(service, "GET", "/healthz")
+    assert c1 == 200
+    assert json.loads(b1.decode("utf-8"))["status"] == "ok"
+
+    c2, _, _, _ = dispatch_request(service, "HEAD", "/")
+    assert c2 == 200
+
+    c3, _, _, _ = dispatch_request(service, "HEAD", "/healthz")
+    assert c3 == 200

@@ -335,6 +335,7 @@ class SkyGuardService:
         self,
         cluster_id: str = "default",
         inject_fault: bool = False,
+        station_index: int = 0,
         opener: Any = None,
     ) -> dict[str, Any]:
         """Fetch live readings from public-apis Weather providers and run real-time detection."""
@@ -342,13 +343,15 @@ class SkyGuardService:
             cluster_id=cluster_id,
             project_root=self.project_root,
             opener=opener,
+            target_index=station_index,
         )
+        idx = int(batch.get("target_index", 0))
         target_payload = dict(batch["target_payload"])
         if inject_fault:
             target_payload["temperature_c"] = 55.4
             target_payload["relative_humidity_pct"] = 95.5
-            batch["stations"][0]["temperature_c"] = 55.4
-            batch["stations"][0]["relative_humidity_pct"] = 95.5
+            batch["stations"][idx]["temperature_c"] = 55.4
+            batch["stations"][idx]["relative_humidity_pct"] = 95.5
         detection = self.ingest_observation(target_payload)
         return {
             **detection,
@@ -356,6 +359,8 @@ class SkyGuardService:
             "cluster_id": batch["cluster_id"],
             "cluster_label": batch["cluster_label"],
             "fetch_ms": batch["fetch_ms"],
+            "target_index": idx,
+            "station_count": int(batch.get("station_count", len(batch["stations"]))),
             "public_stations": batch["stations"],
             "realtime_stats": self.get_realtime_stats(),
         }
@@ -372,21 +377,36 @@ class SkyGuardService:
         }
 
     def get_station_health(self, station_id: str) -> dict[str, Any]:
-        """Compute per-station health summary from stored observations."""
-        raw_rows = self.repository.get_raw_observations(station_id=station_id)
-        if not raw_rows:
-            raise KeyError(f"Station '{station_id}' not found.")
-        recent_rows = raw_rows[-336:]
-        df = pd.DataFrame(recent_rows).rename(
-            columns={
-                "timestamp": "time",
-                "station_id": "station",
-                "temperature_c": "temp",
-                "pressure_hpa": "pres",
-                "relative_humidity_pct": "rhum",
-            }
-        )
-        pred = self.detector.predict_dataframe(df, compute_shap=False)
+        """Compute per-station health summary using stored detection results when available."""
+        stored = self.repository.query_observations(station_id=station_id, limit=336)
+        if stored and all(r.get("imputed_temperature_c") is not None for r in stored):
+            pred = pd.DataFrame(stored).rename(
+                columns={
+                    "timestamp": "time",
+                    "station_id": "station",
+                    "temperature_c": "temp",
+                    "pressure_hpa": "pres",
+                    "relative_humidity_pct": "rhum",
+                    "is_anomaly": "is_anomaly_pred",
+                    "root_cause": "root_cause_pred",
+                }
+            )
+            pred["is_anomaly_pred"] = pred["is_anomaly_pred"].astype(bool)
+        else:
+            raw_rows = self.repository.get_raw_observations(station_id=station_id)
+            if not raw_rows:
+                raise KeyError(f"Station '{station_id}' not found.")
+            recent_rows = raw_rows[-336:]
+            df = pd.DataFrame(recent_rows).rename(
+                columns={
+                    "timestamp": "time",
+                    "station_id": "station",
+                    "temperature_c": "temp",
+                    "pressure_hpa": "pres",
+                    "relative_humidity_pct": "rhum",
+                }
+            )
+            pred = self.detector.predict_dataframe(df, compute_shap=False)
         report = self.detector.assess_sensor_health(pred, station_id=station_id, window_hours=168)
         return {
             "station_id": report.station,
@@ -465,7 +485,9 @@ def dispatch_request(
     if len(body) > max_bytes:
         return _json_resp(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": f"Payload exceeds {service.config.max_upload_mb} MB limit."})
 
-    if method == "GET":
+    if method in ("GET", "HEAD"):
+        if path == "/healthz":
+            return _json_resp(HTTPStatus.OK, {"status": "ok", "model_version": MODEL_VERSION})
         if path == "/":
             return HTTPStatus.OK, "text/html; charset=utf-8", OPERATOR_UI_HTML.encode("utf-8"), extra_headers
         if path == "/dashboard":
@@ -609,9 +631,17 @@ def dispatch_request(
                 cluster_id = str(obj.get("cluster_id", "default"))
                 inject_fault = bool(obj.get("inject_fault", False))
                 try:
+                    station_index = int(obj.get("station_index", 0))
+                except (TypeError, ValueError):
+                    station_index = 0
+                try:
                     return _json_resp(
                         HTTPStatus.OK,
-                        service.poll_public_weather(cluster_id=cluster_id, inject_fault=inject_fault),
+                        service.poll_public_weather(
+                            cluster_id=cluster_id,
+                            inject_fault=inject_fault,
+                            station_index=station_index,
+                        ),
                     )
                 except OSError as exc:
                     return _json_resp(
@@ -690,7 +720,8 @@ def create_http_server(
                 self.send_header(k, v)
             self.end_headers()
             try:
-                self.wfile.write(payload)
+                if method != "HEAD":
+                    self.wfile.write(payload)
             except (BrokenPipeError, ConnectionResetError):
                 return
 
@@ -699,6 +730,9 @@ def create_http_server(
 
         def do_GET(self) -> None:
             self._handle("GET")
+
+        def do_HEAD(self) -> None:
+            self._handle("HEAD")
 
         def do_POST(self) -> None:
             self._handle("POST")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 import webbrowser
@@ -19,8 +20,17 @@ from skyguard.pipeline import run_full_pipeline
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Launch SkyGuard AI Web Studio")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8000, help="Port (default: 8000)")
+    parser.add_argument(
+        "--host",
+        default=os.getenv("SKYGUARD_HOST", "127.0.0.1"),
+        help="Bind host (default: 127.0.0.1 or SKYGUARD_HOST)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("PORT", "8000")),
+        help="Port (default: 8000 or PORT env var)",
+    )
     parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
     args = parser.parse_args()
 

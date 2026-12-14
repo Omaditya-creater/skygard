@@ -1,0 +1,13 @@
+.git
+.github
+.agents
+.gemini
+.mypy_cache
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+wheels
+outputs/*.db*
+.env
+.env.*

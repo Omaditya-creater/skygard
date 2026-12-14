@@ -250,6 +250,7 @@ def fetch_live_weather_network(
     project_root: Path | None = None,
     opener: Callable[..., Any] | None = None,
     timeout_s: float = 6.0,
+    target_index: int = 0,
 ) -> dict[str, Any]:
     """Fetch live multi-station telemetry via public-apis providers and attach neighbor consensus."""
     label, stations = load_cluster_stations(cluster_id, project_root=project_root)
@@ -263,8 +264,9 @@ def fetch_live_weather_network(
         readings = fetch_met_norway_network(stations, opener=opener, timeout_s=timeout_s)
 
     fetch_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    target = dict(readings[0])
-    peers = readings[1:] if len(readings) > 1 else readings
+    idx = target_index % len(readings)
+    target = dict(readings[idx])
+    peers = [r for i, r in enumerate(readings) if i != idx] or readings
 
     nbr_temp = [p["temperature_c"] for p in peers]
     nbr_pres = [p["pressure_hpa"] for p in peers]
@@ -290,6 +292,8 @@ def fetch_live_weather_network(
         "cluster_id": cluster_id if cluster_id in STATION_CLUSTERS else "default",
         "cluster_label": label,
         "fetch_ms": fetch_ms,
+        "target_index": idx,
+        "station_count": len(readings),
         "target_payload": target_payload,
         "stations": readings,
     }

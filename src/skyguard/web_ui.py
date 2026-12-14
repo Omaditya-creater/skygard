@@ -748,7 +748,7 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
       </h2>
       <div class="controls" style="justify-content:space-between; align-items:center;">
         <div class="controls">
-          <select id="pubClusterSel" aria-label="Public weather cluster" style="min-width:260px;">
+          <select id="pubClusterSel" aria-label="Public weather cluster" onchange="onPublicClusterChange()" style="min-width:260px;">
             <option value="default">AWS Baseline Network (Station 10637 + 4 Neighbors)</option>
             <option value="bhubaneswar_cyclone">IMD Odisha Coast (Bhubaneswar Cyclone Corridor)</option>
             <option value="delhi_heatwave">IMD Delhi NCR (Heatwave Network)</option>
@@ -1037,6 +1037,8 @@ const sceneState = {
     { station_id: '10641', name: 'Offenbach Wetterpark', latitude: 50.0894, longitude: 8.7864, elevation: 119 }
   ],
   mode: 'normal',
+  activeStationId: '10637',
+  livePublicCluster: null,
   anomalyActive: false,
   yaw: 0.45,
   pitch: 0.42,
@@ -1093,7 +1095,7 @@ function projectStationsLocal() {
     x: (s.longitude - baseLon) * 32.0,
     z: -(s.latitude - baseLat) * 48.0,
     y: 0.9 + ((s.elevation || 100) - 85) * 0.025,
-    isTarget: idx === 0 || s.station_id === '10637'
+    isTarget: sceneState.activeStationId ? s.station_id === sceneState.activeStationId : idx === 0
   }));
 }
 
@@ -1421,10 +1423,16 @@ async function submitObservation() {
     return;
   }
   renderObservationOutcome(data, tVal, pVal, rVal);
-  await refreshAll(false, false);
+  await refreshAll(false, false, payload.station_id);
 }
 
 let pubStreamTimer = null;
+let pubStationIdx = 0;
+
+function onPublicClusterChange() {
+  pubStationIdx = 0;
+  pollPublicWeather(false, false);
+}
 
 function togglePublicStream() {
   const btn = document.getElementById('btnAutoStream');
@@ -1436,26 +1444,28 @@ function togglePublicStream() {
     btn.classList.add('secondary');
     showToast('Live public API stream stopped');
   } else {
+    pubStationIdx = 0;
     btn.textContent = 'Auto-stream (5s): Live';
     btn.classList.remove('secondary');
     btn.classList.add('ok');
-    pollPublicWeather(false);
-    pubStreamTimer = setInterval(() => pollPublicWeather(false), 5000);
+    pollPublicWeather(false, true);
+    pubStreamTimer = setInterval(() => pollPublicWeather(false, true), 5000);
     showToast('Live public API stream started (5s)');
   }
 }
 
-async function pollPublicWeather(injectFault = false) {
+async function pollPublicWeather(injectFault = false, advanceStation = false) {
   const btn = document.getElementById('btnPollPublic');
   const meta = document.getElementById('pubStreamMeta');
   const latBadge = document.getElementById('pubLatencyBadge');
   const clusterId = document.getElementById('pubClusterSel').value || 'default';
+  const reqIdx = pubStationIdx;
   btn.disabled = true;
   try {
     const res = await fetch('/realtime/poll-public', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cluster_id: clusterId, inject_fault: injectFault })
+      body: JSON.stringify({ cluster_id: clusterId, inject_fault: injectFault, station_index: reqIdx })
     });
     const data = await res.json();
     if (!res.ok) {
@@ -1463,10 +1473,18 @@ async function pollPublicWeather(injectFault = false) {
       showToast(data.error || 'Public Weather API error');
       return;
     }
+    const stationCount = Math.max(1, Number(data.station_count) || (data.public_stations || []).length || 5);
+    if (advanceStation) {
+      pubStationIdx = (reqIdx + 1) % stationCount;
+    }
     if (data.public_stations && data.public_stations.length) {
+      sceneState.livePublicCluster = data.cluster_id || clusterId;
+      sceneState.activeStationId = data.station_id;
       sceneState.stations = data.public_stations;
       if (window.__rebuild3DStations) window.__rebuild3DStations();
-      const tgt = data.public_stations[0];
+      const idx = Math.max(0, Math.min(data.public_stations.length - 1, Number(data.target_index) || 0));
+      const tgt = data.public_stations[idx];
+      document.getElementById('hudLegend').textContent = `${data.cluster_label || 'Live Cluster'} · Station: ${tgt.station_id} (${tgt.name || ''})`;
       document.getElementById('obsStation').value = tgt.station_id;
       document.getElementById('obsTemp').value = tgt.temperature_c;
       document.getElementById('obsPres').value = tgt.pressure_hpa;
@@ -1474,9 +1492,9 @@ async function pollPublicWeather(injectFault = false) {
       renderObservationOutcome(data, tgt.temperature_c, tgt.pressure_hpa, tgt.relative_humidity_pct);
     }
     const rs = data.realtime_stats || {};
-    meta.textContent = `${data.provider} · Fetch ${data.fetch_ms} ms · Detect ${data.latency_ms} ms · ${(data.public_stations || []).length} stations`;
+    meta.textContent = `${data.provider} · Station ${data.station_id} · Fetch ${data.fetch_ms} ms · Detect ${data.latency_ms} ms`;
     latBadge.textContent = `Stream mean: ${rs.mean_latency_ms ?? data.latency_ms} ms · p95: ${rs.p95_latency_ms ?? data.latency_ms} ms (${rs.total_processed ?? 1} events)`;
-    await refreshAll(false, false);
+    await refreshAll(false, false, data.station_id);
   } catch (err) {
     meta.textContent = 'Live poll error: ' + err;
   } finally {
@@ -1791,7 +1809,7 @@ async function uploadCsv() {
   }
 }
 
-async function loadMetricsAndStations() {
+async function loadMetricsAndStations(preferredStationId = null) {
   const [mRes, sRes, eRes, metaRes] = await Promise.all([
     fetch('/metrics'),
     fetch('/stations'),
@@ -1801,7 +1819,7 @@ async function loadMetricsAndStations() {
   const mData = await mRes.json();
   const sData = await sRes.json();
   const eData = await eRes.json();
-  if (metaRes.ok) {
+  if (metaRes.ok && !sceneState.livePublicCluster) {
     const metaJson = await metaRes.json();
     if (metaJson.stations && metaJson.stations.length) {
       sceneState.stations = metaJson.stations;
@@ -1856,7 +1874,12 @@ async function loadMetricsAndStations() {
     opt.textContent = `Station ${st.station_id} (${st.observation_count} readings)`;
     sel.appendChild(opt);
   }
-  if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  if (preferredStationId && [...sel.options].some(o => o.value === preferredStationId)) {
+    sel.value = preferredStationId;
+  } else if (prev && [...sel.options].some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+  sceneState.activeStationId = sel.value || sceneState.activeStationId;
   animateNumber(document.getElementById('kpiObs'), totalObs, '', 0);
   document.getElementById('kpiAlerts').textContent = `${totalAnom} anomalies detected across network`;
 }
@@ -1865,6 +1888,8 @@ async function refreshStationView(update3d = true) {
   const sid = document.getElementById('activeStation').value;
   if (!sid) return;
   document.getElementById('obsStation').value = sid;
+  sceneState.activeStationId = sid;
+  if (update3d && window.__rebuild3DStations) window.__rebuild3DStations();
   const safeFetch = (url) => fetch(url).catch(() => ({ ok: false, json: async () => ({}) }));
   const [hRes, oRes, dRes] = await Promise.all([
     safeFetch(`/stations/${encodeURIComponent(sid)}/health`),
@@ -2022,9 +2047,9 @@ function exportCsv() {
   window.location = '/alerts/export?' + p.toString();
 }
 
-async function refreshAll(notify = false, update3d = true) {
+async function refreshAll(notify = false, update3d = true, preferredStationId = null) {
   try {
-    await loadMetricsAndStations();
+    await loadMetricsAndStations(preferredStationId);
   } catch (err) {
     console.error('Failed loading metrics/stations:', err);
   }

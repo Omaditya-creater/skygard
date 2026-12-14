@@ -359,6 +359,7 @@ class SkyGuardRepository:
                     COALESCE(a.confidence, 1.0) AS confidence,
                     COALESCE(a.severity, 'none') AS severity,
                     COALESCE(a.probable_category, 'normal') AS probable_category,
+                    COALESCE(a.root_cause, 'NORMAL') AS root_cause,
                     COALESCE(a.explanation, '') AS explanation,
                     a.imputed_temperature_c,
                     a.imputed_pressure_hpa,
