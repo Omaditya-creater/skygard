@@ -2119,7 +2119,7 @@ function resetAlertFilters() {
   loadAlerts();
 }
 
-async function loadAlerts() {
+async function loadAlerts(retryAttempt = 0) {
   const p = new URLSearchParams();
   const sev = document.getElementById('fltSeverity').value;
   const st = document.getElementById('fltStatus').value;
@@ -2130,6 +2130,12 @@ async function loadAlerts() {
   const countBadge = document.getElementById('alertsCountBadge');
   try {
     const res = await fetch('/alerts?' + p.toString(), { cache: 'no-store' });
+    if (res.status === 503 && retryAttempt < 6) {
+      if (countBadge) countBadge.textContent = 'warming up...';
+      tbody.innerHTML = '<tr><td colspan="10" class="meta-text" style="padding:16px;text-align:center;">Models warming up on cloud server, loading alerts automatically...</td></tr>';
+      setTimeout(() => loadAlerts(retryAttempt + 1), 1500);
+      return;
+    }
     const data = await safeJson(res);
     if (!res.ok) {
       if (countBadge) countBadge.textContent = 'error loading alerts';
