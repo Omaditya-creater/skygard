@@ -488,17 +488,18 @@ def dispatch_request(
         return _json_resp(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": f"Payload exceeds {service.config.max_upload_mb} MB limit."})
 
     if method in ("GET", "HEAD"):
+        html_headers = {**extra_headers, "Cache-Control": "no-store"}
         if path == "/healthz":
             return _json_resp(HTTPStatus.OK, {"status": "ok", "model_version": MODEL_VERSION})
         if path == "/":
-            return HTTPStatus.OK, "text/html; charset=utf-8", OPERATOR_UI_HTML.encode("utf-8"), extra_headers
+            return HTTPStatus.OK, "text/html; charset=utf-8", OPERATOR_UI_HTML.encode("utf-8"), html_headers
         if path == "/dashboard":
             if service.dashboard_html_path and service.dashboard_html_path.exists():
                 return (
                     HTTPStatus.OK,
                     "text/html; charset=utf-8",
                     service.dashboard_html_path.read_bytes(),
-                    extra_headers,
+                    html_headers,
                 )
             return _json_resp(HTTPStatus.NOT_FOUND, {"error": "Dashboard HTML not generated yet. Run skyguard.cli run first."})
         if path == "/observations":

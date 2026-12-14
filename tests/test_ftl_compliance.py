@@ -777,3 +777,55 @@ def test_public_weather_offline_relay_and_ui_stream_guards(tmp_path: Path) -> No
         "fmtVal",
     ):
         assert token in html
+
+
+
+def test_seeded_csv_alerts_single_quoted_affected_parameters_and_no_store_html(tmp_path: Path) -> None:
+    """Verify CSV-seeded alerts with Python repr lists never crash GET /alerts (HTTP 500) and HTML disables caching."""
+    import sqlite3
+
+    root = Path(__file__).resolve().parent.parent
+    seed_csv = root / "outputs" / "skyguard_predictions_2025_h2.csv"
+    assert seed_csv.exists(), "Seed benchmark predictions CSV must exist for cloud startup"
+
+    pred_df = pd.read_csv(seed_csv)
+    repo = SkyGuardRepository(tmp_path / "seeded_cloud.db")
+    repo.save_raw_observations(pred_df, source_name="aws_anomaly_benchmark_2025.csv")
+    inserted = repo.save_detection_results(pred_df, model_version="skyguard-hybrid-1.1.0")
+    assert inserted > 0
+
+    high_new = repo.query_alerts(severity="high", status="new", limit=50)
+    assert len(high_new) > 0
+    assert all(isinstance(rec.affected_parameters, list) for rec in high_new)
+
+    # Also verify legacy pre-existing DB rows with Python repr strings decode cleanly
+    with sqlite3.connect(tmp_path / "seeded_cloud.db") as conn:
+        conn.execute(
+            "UPDATE alerts SET affected_parameters = ? WHERE alert_id = ?",
+            ("['temperature_c', 'pressure_hpa']", high_new[0].alert_id),
+        )
+    recovered = repo.query_alerts(severity="high", status="new", limit=5)
+    assert recovered[0].affected_parameters == ["temperature_c", "pressure_hpa"]
+
+    # Verify HTTP GET /alerts returns 200 and GET / sends Cache-Control: no-store
+    clean_df = _canonical_df("10637", 240).rename(
+        columns={
+            "timestamp": "time",
+            "station_id": "station",
+            "temperature_c": "temp",
+            "pressure_hpa": "pres",
+            "relative_humidity_pct": "rhum",
+        }
+    )
+    det = SkyGuardDetector().fit(clean_df)
+    svc = SkyGuardService(detector=det, repository=repo)
+
+    c_alerts, _, b_alerts, h_alerts = dispatch_request(svc, "GET", "/alerts?severity=high&status=new&limit=50")
+    assert c_alerts == 200
+    parsed_alerts = json.loads(b_alerts.decode("utf-8"))
+    assert len(parsed_alerts["alerts"]) > 0
+    assert h_alerts.get("Cache-Control") == "no-store"
+
+    c_root, _, _, h_root = dispatch_request(svc, "GET", "/")
+    assert c_root == 200
+    assert h_root.get("Cache-Control") == "no-store"

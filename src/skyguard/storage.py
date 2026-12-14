@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import io
 import json
@@ -15,6 +16,30 @@ import pandas as pd
 
 from skyguard.config import VALID_ALERT_TRANSITIONS, AlertStatus
 from skyguard.preprocessing import parse_utc_timestamps
+
+
+def _normalize_string_list(value: Any) -> list[str]:
+    """Parse list-like metadata (JSON array, Python repr list, or scalar) safely."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item is not None and str(item).strip()]
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed if item is not None and str(item).strip()]
+    except json.JSONDecodeError:
+        pass
+    try:
+        literal = ast.literal_eval(text)
+        if isinstance(literal, (list, tuple)):
+            return [str(item) for item in literal if item is not None and str(item).strip()]
+    except (ValueError, SyntaxError):
+        pass
+    return [part.strip() for part in text.split(",") if part.strip()]
 
 
 @dataclass(frozen=True)
@@ -181,11 +206,7 @@ class SkyGuardRepository:
             ts = ts_list[idx]
             sid = str(r.get("station", "10637"))
             is_anom = bool(r["is_anomaly_pred"])
-            affected = r.get("affected_parameters", "[]")
-            if isinstance(affected, (list, tuple)):
-                affected_json = json.dumps(list(affected))
-            else:
-                affected_json = str(affected)
+            affected_json = json.dumps(_normalize_string_list(r.get("affected_parameters", "[]")))
 
             proc_rows.append(
                 (
@@ -437,7 +458,7 @@ class SkyGuardRepository:
             alert_id=int(r["alert_id"]),
             station_id=str(r["station_id"]),
             timestamp=str(r["timestamp"]),
-            affected_parameters=json.loads(str(r["affected_parameters"])),
+            affected_parameters=_normalize_string_list(r["affected_parameters"]),
             observed_values=json.loads(str(r["observed_values"])),
             imputed_values=json.loads(str(r["imputed_values"])),
             anomaly_score=float(r["anomaly_score"]),

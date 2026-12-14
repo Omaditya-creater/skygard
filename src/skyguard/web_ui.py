@@ -2129,7 +2129,7 @@ async function loadAlerts() {
   const tbody = document.getElementById('alertsBody');
   const countBadge = document.getElementById('alertsCountBadge');
   try {
-    const res = await fetch('/alerts?' + p.toString());
+    const res = await fetch('/alerts?' + p.toString(), { cache: 'no-store' });
     const data = await safeJson(res);
     if (!res.ok) {
       if (countBadge) countBadge.textContent = 'error loading alerts';
@@ -2210,21 +2210,21 @@ function exportCsv() {
 }
 
 async function refreshAll(notify = false, update3d = true, preferredStationId = null) {
-  try {
-    await loadMetricsAndStations(preferredStationId);
-  } catch (err) {
-    console.error('Failed loading metrics/stations:', err);
-  }
-  try {
-    await refreshStationView(update3d);
-  } catch (err) {
-    console.error('Failed refreshing station view:', err);
-  }
-  try {
-    await loadAlerts();
-  } catch (err) {
-    console.error('Failed loading alerts:', err);
-  }
+  await Promise.allSettled([
+    loadAlerts().catch(err => console.error('Failed loading alerts:', err)),
+    (async () => {
+      try {
+        await loadMetricsAndStations(preferredStationId);
+      } catch (err) {
+        console.error('Failed loading metrics/stations:', err);
+      }
+      try {
+        await refreshStationView(update3d);
+      } catch (err) {
+        console.error('Failed refreshing station view:', err);
+      }
+    })()
+  ]);
   if (notify) showToast('Telemetry refreshed');
 }
 
