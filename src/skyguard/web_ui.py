@@ -538,6 +538,8 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
   /* Charts & Ranked Bars */
   #chartDiv, #phase3dDiv { width: 100%; height: 400px; }
   #uploadChartDiv { width: 100%; height: 360px; }
+  #liveStreamChart { width: 100%; height: 220px; }
+  .live-log { max-height: 220px; }
   .cause-list { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
   .cause-item { display: flex; flex-direction: column; gap: 4px; }
   .cause-head {
@@ -765,6 +767,23 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
         </div>
         <div class="meta-text mono" id="pubLatencyBadge">Stream p95: -- ms</div>
       </div>
+      <div class="row cols-viz" style="margin-top:14px; margin-bottom:0;">
+        <div>
+          <div class="meta-text" style="margin-bottom:6px;">Live telemetry stream graph (real-time Temperature °C, Pressure hPa &amp; Humidity %)</div>
+          <div id="liveStreamChart">
+            <div class="result-box" style="margin-top:0;">Click <b>Poll live feed</b> or <b>Auto-stream (5s)</b> to plot live incoming weather readings here in real time.</div>
+          </div>
+        </div>
+        <div>
+          <div class="meta-text" style="margin-bottom:6px;">Latest live stream events</div>
+          <div class="table-wrap live-log">
+            <table>
+              <thead><tr><th>Time (UTC)</th><th>Station</th><th>Telemetry</th><th>Status</th></tr></thead>
+              <tbody id="liveEventsBody"><tr><td colspan="4" class="meta-text" style="padding:12px;">Waiting for live stream poll...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="row cols-hero">
@@ -812,6 +831,10 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
       <h2>
         <span>Recent anomaly alerts <span id="alertsCountBadge" class="meta-text mono" style="margin-left:8px;"></span></span>
         <span class="controls">
+          <select id="fltScope" aria-label="Filter alert source" onchange="loadAlerts()">
+            <option value="all">All (Live first)</option>
+            <option value="live">Live / uploaded only</option>
+          </select>
           <select id="fltSeverity" aria-label="Filter severity" onchange="loadAlerts()">
             <option value="">All severities</option>
             <option value="critical">Critical</option>
@@ -1033,6 +1056,13 @@ function showTab(id, btn) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(id).classList.add('active');
   btn.classList.add('active');
+  if (id === 'tabLive' && window.Plotly && liveStreamHistory.length) {
+    setTimeout(() => {
+      try {
+        if (document.getElementById('liveStreamChart').data) Plotly.Plots.resize('liveStreamChart');
+      } catch (_e) {}
+    }, 60);
+  }
   if (id === 'tabHealth' && window.Plotly) {
     setTimeout(() => {
       try {
@@ -1116,15 +1146,20 @@ function updateDisasterBanner(da) {
 }
 
 function projectStationsLocal() {
-  const baseLat = sceneState.stations[0]?.latitude || 50.05;
-  const baseLon = sceneState.stations[0]?.longitude || 8.6;
-  return sceneState.stations.map((s, idx) => ({
+  const list = sceneState.stations || [];
+  if (!list.length) return [];
+  const avgLat = list.reduce((acc, s) => acc + (Number(s.latitude) || 50.05), 0) / list.length;
+  const avgLon = list.reduce((acc, s) => acc + (Number(s.longitude) || 8.6), 0) / list.length;
+  const rawPts = list.map((s, idx) => ({
     ...s,
-    x: (s.longitude - baseLon) * 32.0,
-    z: -(s.latitude - baseLat) * 48.0,
-    y: 0.9 + ((s.elevation || 100) - 85) * 0.025,
+    dx: (Number(s.longitude) || avgLon) - avgLon,
+    dz: -((Number(s.latitude) || avgLat) - avgLat),
+    y: 0.9 + Math.max(-0.5, Math.min(2.2, ((Number(s.elevation) || 100) - 85) * 0.02)),
     isTarget: sceneState.activeStationId ? s.station_id === sceneState.activeStationId : idx === 0
   }));
+  const maxSpan = Math.max(0.05, ...rawPts.map(p => Math.max(Math.abs(p.dx), Math.abs(p.dz))));
+  const scale = Math.min(48.0, 5.5 / maxSpan);
+  return rawPts.map(p => ({ ...p, x: p.dx * scale, z: p.dz * scale }));
 }
 
 function init3DViewport() {
@@ -1398,7 +1433,20 @@ async function runScenario(scenario) {
     else if (scenario === 'severe_heatwave') { tEl.value = 44.5; pEl.value = 1006.5; rEl.value = 42.0; }
     else if (scenario === 'comm_blackout') { tEl.value = -999.9; pEl.value = 1011.0; rEl.value = -999.9; }
     else { tEl.value = 20.4; pEl.value = 1014.2; rEl.value = 62.0; }
-    renderObservationOutcome(data, parseFloat(tEl.value), parseFloat(pEl.value), parseFloat(rEl.value));
+    const tVal = parseFloat(tEl.value), pVal = parseFloat(pEl.value), rVal = parseFloat(rEl.value);
+    pushLiveStreamEvent({
+      timestamp: data.timestamp || new Date().toISOString(),
+      station_id: data.station_id || sid,
+      temp: tVal,
+      pres: pVal,
+      rhum: rVal,
+      imp_temp: data.imputed_estimates?.temperature_c,
+      is_anomaly: Boolean(data.is_anomaly),
+      root_cause: data.root_cause || 'NORMAL',
+      severity: data.severity || 'none',
+      provider: 'Disaster Simulator'
+    });
+    renderObservationOutcome(data, tVal, pVal, rVal);
     await refreshAll(false, false, sid);
   } catch (err) {
     box.innerHTML = `<span class="badge critical">Simulation failed</span> ${escHtml(err)}`;
@@ -1460,6 +1508,18 @@ async function submitObservation() {
       showToast('Validation error: ' + (data.error || res.status));
       return;
     }
+    pushLiveStreamEvent({
+      timestamp: data.timestamp || payload.timestamp,
+      station_id: data.station_id || payload.station_id,
+      temp: tVal,
+      pres: pVal,
+      rhum: rVal,
+      imp_temp: data.imputed_estimates?.temperature_c,
+      is_anomaly: Boolean(data.is_anomaly),
+      root_cause: data.root_cause || 'NORMAL',
+      severity: data.severity || 'none',
+      provider: 'Manual Telemetry'
+    });
     renderObservationOutcome(data, tVal, pVal, rVal);
     await refreshAll(false, false, payload.station_id);
   } catch (err) {
@@ -1507,11 +1567,98 @@ function togglePublicStream() {
   }
 }
 
+const liveStreamHistory = [];
+
+function pushLiveStreamEvent(evt) {
+  if (!evt || !evt.timestamp) return;
+  const exists = liveStreamHistory.some(x => x.timestamp === evt.timestamp && x.station_id === evt.station_id);
+  if (!exists) liveStreamHistory.push(evt);
+  while (liveStreamHistory.length > 60) liveStreamHistory.shift();
+  renderLiveStreamPanel();
+}
+
+function renderLiveStreamPanel() {
+  const chartEl = document.getElementById('liveStreamChart');
+  const tbody = document.getElementById('liveEventsBody');
+  if (!chartEl || !tbody) return;
+
+  if (!liveStreamHistory.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="meta-text" style="padding:12px;">Waiting for live stream poll...</td></tr>';
+    return;
+  }
+
+  const recentRows = liveStreamHistory.slice(-12).reverse();
+  tbody.innerHTML = recentRows.map(r => {
+    const cls = r.is_anomaly ? safeBadgeClass(r.severity || 'critical') : 'healthy';
+    const label = r.is_anomaly ? (r.root_cause || 'FAULT') : 'NORMAL';
+    return `<tr>
+      <td class="mono">${escHtml(String(r.timestamp).slice(11, 19))}</td>
+      <td class="mono">${escHtml(r.station_id)}</td>
+      <td class="mono">${fmtVal(r.temp)}°C / ${fmtVal(r.pres)} / ${fmtVal(r.rhum)}%</td>
+      <td><span class="badge ${cls}">${escHtml(label)}</span></td>
+    </tr>`;
+  }).join('');
+
+  const xs = liveStreamHistory.map(r => r.timestamp);
+  const temps = liveStreamHistory.map(r => r.temp);
+  const impTemps = liveStreamHistory.map(r => r.imp_temp ?? r.temp);
+  const isAnom = liveStreamHistory.map(r => Boolean(r.is_anomaly));
+  const labels = liveStreamHistory.map(r => `${r.station_id} (${r.root_cause || 'NORMAL'})`);
+
+  if (!window.Plotly) {
+    drawFallbackUploadChart(chartEl, xs, temps, impTemps, isAnom, 'Live Temp (°C)', 220);
+    return;
+  }
+
+  const anomIdx = isAnom.map((f, i) => f ? i : -1).filter(i => i >= 0);
+  Plotly.react(chartEl, [
+    {
+      x: xs,
+      y: temps,
+      text: labels,
+      name: 'Live Temp (°C)',
+      type: 'scatter',
+      mode: 'lines+markers',
+      line: { color: '#38bdf8', width: 2 },
+      marker: { size: 6, color: '#38bdf8' }
+    },
+    {
+      x: xs,
+      y: liveStreamHistory.map(r => r.rhum),
+      name: 'Humidity (%)',
+      yaxis: 'y2',
+      type: 'scatter',
+      mode: 'lines+markers',
+      line: { color: '#2dd4bf', width: 1.4, dash: 'dot' },
+      marker: { size: 4, color: '#2dd4bf' }
+    },
+    {
+      x: anomIdx.map(i => xs[i]),
+      y: anomIdx.map(i => temps[i] ?? impTemps[i]),
+      text: anomIdx.map(i => labels[i]),
+      name: 'Fault Detected',
+      type: 'scatter',
+      mode: 'markers',
+      marker: { color: '#e5484d', size: 10, symbol: 'diamond' }
+    }
+  ], {
+    paper_bgcolor: 'rgba(0,0,0,0)',
+    plot_bgcolor: '#07080d',
+    font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
+    margin: { t: 24, l: 48, r: 44, b: 30 },
+    legend: { orientation: 'h', y: 1.18, font: { color: '#eef0f5' } },
+    xaxis: { gridcolor: 'rgba(238,240,245,0.06)', zeroline: false },
+    yaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.06)', zeroline: false },
+    yaxis2: { title: 'RH (%)', overlaying: 'y', side: 'right', showgrid: false, range: [0, 105] }
+  }, { responsive: true });
+}
+
 async function refreshLiveStreamState(activeSid) {
-  const safeFetch = (url) => fetch(url).catch(() => ({ ok: false, json: async () => ({}) }));
-  const [sRes, hRes] = await Promise.all([
+  const safeFetch = (url) => fetch(url, { cache: 'no-store' }).catch(() => ({ ok: false, json: async () => ({}) }));
+  const [sRes, hRes, oRes] = await Promise.all([
     safeFetch('/stations'),
-    activeSid ? safeFetch(`/stations/${encodeURIComponent(activeSid)}/health`) : Promise.resolve({ ok: false })
+    activeSid ? safeFetch(`/stations/${encodeURIComponent(activeSid)}/health`) : Promise.resolve({ ok: false }),
+    activeSid ? safeFetch(`/observations?station_id=${encodeURIComponent(activeSid)}&limit=300`) : Promise.resolve({ ok: false })
   ]);
   if (sRes.ok) {
     const sData = await safeJson(sRes);
@@ -1534,7 +1681,18 @@ async function refreshLiveStreamState(activeSid) {
     const h = await safeJson(hRes);
     applyStationHealthUi(h);
   }
-  healthChartsDirty = true;
+  if (oRes.ok) {
+    const oData = await safeJson(oRes);
+    lastHealthObsRows = oData.observations || [];
+    if (document.getElementById('tabHealth').classList.contains('active')) {
+      renderHealthCharts(lastHealthObsRows);
+      healthChartsDirty = false;
+    } else {
+      healthChartsDirty = true;
+    }
+  } else {
+    healthChartsDirty = true;
+  }
   try { await loadAlerts(); } catch (_e) {}
 }
 
@@ -1576,6 +1734,18 @@ async function pollPublicWeather(injectFault = false, advanceStation = false) {
       document.getElementById('obsPres').value = tgt.pressure_hpa;
       document.getElementById('obsRhum').value = tgt.relative_humidity_pct;
       renderObservationOutcome(data, tgt.temperature_c, tgt.pressure_hpa, tgt.relative_humidity_pct);
+      pushLiveStreamEvent({
+        timestamp: data.timestamp || tgt.timestamp || new Date().toISOString(),
+        station_id: tgt.station_id || data.station_id,
+        temp: tgt.temperature_c,
+        pres: tgt.pressure_hpa,
+        rhum: tgt.relative_humidity_pct,
+        imp_temp: data.imputed_estimates?.temperature_c,
+        is_anomaly: Boolean(data.is_anomaly),
+        root_cause: data.root_cause || 'NORMAL',
+        severity: data.severity || 'none',
+        provider: data.provider || 'Live Feed'
+      });
     }
     const rs = data.realtime_stats || {};
     meta.textContent = `${data.provider} · Station ${data.station_id} · Fetch ${data.fetch_ms} ms · Detect ${data.latency_ms} ms`;
@@ -1602,13 +1772,14 @@ function zNorm(arr) {
   return arr.map(v => (v === null || v === undefined || !Number.isFinite(v)) ? null : Number(((v - mean) / std).toFixed(3)));
 }
 
-function drawFallbackUploadChart(container, xLabels, obsVals, impVals, isAnom, unitLabel) {
+function drawFallbackUploadChart(container, xLabels, obsVals, impVals, isAnom, unitLabel, heightPx = 350) {
   container.innerHTML = '';
   const canvas = document.createElement('canvas');
+  const hCanvas = Number(heightPx) || 350;
   canvas.width = container.clientWidth || 720;
-  canvas.height = 350;
+  canvas.height = hCanvas;
   canvas.style.width = '100%';
-  canvas.style.height = '350px';
+  canvas.style.height = hCanvas + 'px';
   container.appendChild(canvas);
   const ctx = canvas.getContext('2d');
   const pad = { t: 24, r: 24, b: 32, l: 56 };
@@ -1620,7 +1791,7 @@ function drawFallbackUploadChart(container, xLabels, obsVals, impVals, isAnom, u
   const minV = Math.min(...allVals);
   const maxV = Math.max(...allVals);
   const span = (maxV - minV) || 1;
-  const xPos = i => pad.l + (i / Math.max(1, xLabels.length - 1)) * w;
+  const xPos = i => xLabels.length <= 1 ? (pad.l + w * 0.5) : (pad.l + (i / (xLabels.length - 1)) * w);
   const yPos = v => pad.t + (1 - (v - minV) / span) * h;
 
   ctx.strokeStyle = 'rgba(238,240,245,0.08)';
@@ -1655,6 +1826,16 @@ function drawFallbackUploadChart(container, xLabels, obsVals, impVals, isAnom, u
     else ctx.lineTo(xPos(i), yPos(v));
   });
   ctx.stroke();
+
+  if (obsVals.length <= 24) {
+    obsVals.forEach((v, i) => {
+      if (v === null || !Number.isFinite(v)) return;
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(xPos(i), yPos(v), 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
 
   isAnom.forEach((flag, i) => {
     if (!flag) return;
@@ -1996,29 +2177,36 @@ function applyStationHealthUi(h) {
 
 function renderHealthCharts(rows) {
   if (!rows) return;
+  const chartDiv = document.getElementById('chartDiv');
+  const p3dDiv = document.getElementById('phase3dDiv');
+  if (!rows.length) {
+    if (chartDiv) chartDiv.innerHTML = '<div class="result-box">No observations stored for this station yet. Poll live feed or run a simulation to stream data.</div>';
+    if (p3dDiv) p3dDiv.innerHTML = '<div class="result-box">Waiting for observations on this station to plot 3D phase space.</div>';
+    return;
+  }
   const ts = rows.map(r => r.timestamp);
   if (!window.Plotly) {
     drawFallbackUploadChart(
-      document.getElementById('chartDiv'),
+      chartDiv,
       ts,
       rows.map(r => r.temperature_c),
       rows.map(r => r.imputed_temperature_c),
       rows.map(r => Boolean(r.is_anomaly)),
       'Temperature (°C)'
     );
-    const p3d = document.getElementById('phase3dDiv');
-    if (p3d) p3d.innerHTML = '<div class="result-box">3D Plotly library unavailable offline; 2D time-series telemetry rendered above.</div>';
+    if (p3dDiv) p3dDiv.innerHTML = '<div class="result-box">3D Plotly library unavailable offline; 2D time-series telemetry rendered above.</div>';
     return;
   }
   const normRows = rows.filter(r => !r.is_anomaly && r.temperature_c !== null && r.pressure_hpa !== null && r.relative_humidity_pct !== null);
   const anomRows = rows.filter(r => r.is_anomaly);
+  const traceMode = rows.length <= 48 ? 'lines+markers' : 'lines';
 
-  Plotly.newPlot('chartDiv', [
-    { x: ts, y: rows.map(r => r.temperature_c), name: 'Temp (°C)', type: 'scatter', mode: 'lines', line: { color: '#38bdf8', width: 1.6 } },
+  Plotly.react('chartDiv', [
+    { x: ts, y: rows.map(r => r.temperature_c), name: 'Temp (°C)', type: 'scatter', mode: traceMode, line: { color: '#38bdf8', width: 1.8 }, marker: { size: 5 } },
     { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c), name: 'Flagged', type: 'scatter', mode: 'markers', marker: { color: '#e5484d', size: 8, symbol: 'diamond' } },
     { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.imputed_temperature_c), name: 'Corrected', type: 'scatter', mode: 'markers', marker: { color: '#4cc38a', size: 7 } },
-    { x: ts, y: rows.map(r => r.pressure_hpa), name: 'Pressure (hPa)', yaxis: 'y2', type: 'scatter', mode: 'lines', line: { color: '#a3a9b8', width: 1.2 }, visible: 'legendonly' },
-    { x: ts, y: rows.map(r => r.relative_humidity_pct), name: 'Humidity (%)', yaxis: 'y3', type: 'scatter', mode: 'lines', line: { color: '#2dd4bf', width: 1.2 }, visible: 'legendonly' }
+    { x: ts, y: rows.map(r => r.pressure_hpa), name: 'Pressure (hPa)', yaxis: 'y2', type: 'scatter', mode: traceMode, line: { color: '#a3a9b8', width: 1.2 }, marker: { size: 4 }, visible: 'legendonly' },
+    { x: ts, y: rows.map(r => r.relative_humidity_pct), name: 'Humidity (%)', yaxis: 'y3', type: 'scatter', mode: traceMode, line: { color: '#2dd4bf', width: 1.2 }, marker: { size: 4 }, visible: 'legendonly' }
   ], {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: '#07080d',
@@ -2031,7 +2219,7 @@ function renderHealthCharts(rows) {
     yaxis3: { title: 'Humidity (%)', overlaying: 'y', side: 'right', showgrid: false }
   }, { responsive: true });
 
-  Plotly.newPlot('phase3dDiv', [
+  Plotly.react('phase3dDiv', [
     {
       x: normRows.map(r => r.temperature_c),
       y: normRows.map(r => r.pressure_hpa),
@@ -2097,6 +2285,26 @@ async function refreshStationView(update3d = true) {
     const oData = await safeJson(oRes);
     const rows = oData.observations || [];
     lastHealthObsRows = rows;
+    if (!liveStreamHistory.length && rows.length) {
+      for (const r of rows) {
+        if (!String(r.timestamp || '').startsWith('2025-')) {
+          liveStreamHistory.push({
+            timestamp: r.timestamp,
+            station_id: r.station_id || sid,
+            temp: r.temperature_c,
+            pres: r.pressure_hpa,
+            rhum: r.relative_humidity_pct,
+            imp_temp: r.imputed_temperature_c,
+            is_anomaly: Boolean(r.is_anomaly),
+            root_cause: r.root_cause || 'NORMAL',
+            severity: r.severity || 'none',
+            provider: 'Recorded Stream'
+          });
+        }
+      }
+      while (liveStreamHistory.length > 60) liveStreamHistory.shift();
+      if (liveStreamHistory.length) renderLiveStreamPanel();
+    }
     if (rows.length && update3d) {
       const last = rows[rows.length - 1];
       set3DMode(
@@ -2114,6 +2322,8 @@ async function refreshStationView(update3d = true) {
 }
 
 function resetAlertFilters() {
+  const scopeEl = document.getElementById('fltScope');
+  if (scopeEl) scopeEl.value = 'all';
   document.getElementById('fltSeverity').value = '';
   document.getElementById('fltStatus').value = '';
   loadAlerts();
@@ -2121,8 +2331,10 @@ function resetAlertFilters() {
 
 async function loadAlerts(retryAttempt = 0) {
   const p = new URLSearchParams();
+  const scope = document.getElementById('fltScope')?.value || 'all';
   const sev = document.getElementById('fltSeverity').value;
   const st = document.getElementById('fltStatus').value;
+  if (scope === 'live') p.set('live_only', '1');
   if (sev) p.set('severity', sev);
   if (st) p.set('status', st);
   p.set('limit', '50');
@@ -2144,6 +2356,7 @@ async function loadAlerts(retryAttempt = 0) {
     }
     const alerts = data.alerts || [];
     const filterParts = [];
+    if (scope === 'live') filterParts.push('live only');
     if (sev) filterParts.push(`severity: ${sev}`);
     if (st) filterParts.push(`status: ${st}`);
     if (countBadge) {
@@ -2151,7 +2364,7 @@ async function loadAlerts(retryAttempt = 0) {
     }
     tbody.innerHTML = '';
     if (!alerts.length) {
-      const resetBtn = (sev || st)
+      const resetBtn = (scope === 'live' || sev || st)
         ? ' <button class="secondary compact" style="margin-left:8px;" onclick="resetAlertFilters()">Show all alerts</button>'
         : '';
       tbody.innerHTML = `<tr><td colspan="10" class="meta-text" style="padding:18px;text-align:center;">No anomaly alerts found${filterParts.length ? ' for ' + escHtml(filterParts.join(' & ')) : ' yet'}.${resetBtn}</td></tr>`;
@@ -2160,13 +2373,18 @@ async function loadAlerts(retryAttempt = 0) {
     for (const a of alerts) {
       const obs = a.observed_values || {};
       const imp = a.imputed_values || {};
+      const tsStr = String(a.timestamp || '');
+      const isArchive = tsStr.startsWith('2025-');
+      const originBadge = isArchive
+        ? '<span class="badge none" style="margin-left:6px;opacity:0.65;">2025 archive</span>'
+        : '<span class="badge low" style="margin-left:6px;">LIVE</span>';
       const statusLower = String(a.status || 'new').toLowerCase();
       const canAck = statusLower === 'new';
       const canResolve = statusLower !== 'resolved';
       const statusCls = statusLower === 'resolved' ? 'healthy' : (statusLower === 'acknowledged' ? 'low' : 'medium');
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td class="mono">${escHtml((a.timestamp || '').slice(0, 16).replace('T', ' '))}</td>
+        <td class="mono">${escHtml(tsStr.slice(0, 16).replace('T', ' '))}${originBadge}</td>
         <td class="mono">${escHtml(a.station_id)}</td>
         <td><span class="badge ${safeBadgeClass(a.severity)}">${escHtml(a.severity)}</span></td>
         <td>${escHtml(a.root_cause)}</td>
@@ -2208,8 +2426,10 @@ async function updateAlert(id, status) {
 
 function exportCsv() {
   const p = new URLSearchParams();
+  const scope = document.getElementById('fltScope')?.value || 'all';
   const sev = document.getElementById('fltSeverity').value;
   const st = document.getElementById('fltStatus').value;
+  if (scope === 'live') p.set('live_only', '1');
   if (sev) p.set('severity', sev);
   if (st) p.set('status', st);
   window.location = '/alerts/export?' + p.toString();

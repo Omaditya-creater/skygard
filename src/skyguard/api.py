@@ -542,6 +542,7 @@ def dispatch_request(
                 )
             except ValueError as exc:
                 return _json_resp(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            live_only = qs.get("live_only", [""])[0].lower() in ("1", "true", "yes")
             alerts = service.repository.query_alerts(
                 station_id=qs.get("station_id", [None])[0],
                 severity=qs.get("severity", [None])[0],
@@ -549,16 +550,19 @@ def dispatch_request(
                 category=qs.get("category", [None])[0],
                 start_time=qs.get("start_time", [None])[0],
                 end_time=qs.get("end_time", [None])[0],
+                live_only=live_only,
                 limit=limit,
                 offset=offset,
             )
             return _json_resp(HTTPStatus.OK, {"alerts": [asdict(a) for a in alerts]})
         if path == "/alerts/export":
+            live_only = qs.get("live_only", [""])[0].lower() in ("1", "true", "yes")
             csv_out = service.repository.export_alerts_csv(
                 station_id=qs.get("station_id", [None])[0],
                 severity=qs.get("severity", [None])[0],
                 status=qs.get("status", [None])[0],
                 category=qs.get("category", [None])[0],
+                live_only=live_only,
             )
             extra_headers["Content-Disposition"] = 'attachment; filename="skyguard_alerts.csv"'
             return HTTPStatus.OK, "text/csv; charset=utf-8", csv_out.encode("utf-8"), extra_headers

@@ -826,6 +826,40 @@ def test_seeded_csv_alerts_single_quoted_affected_parameters_and_no_store_html(t
     assert len(parsed_alerts["alerts"]) > 0
     assert h_alerts.get("Cache-Control") == "no-store"
 
-    c_root, _, _, h_root = dispatch_request(svc, "GET", "/")
+    c_root, _, b_root, h_root = dispatch_request(svc, "GET", "/")
     assert c_root == 200
     assert h_root.get("Cache-Control") == "no-store"
+    root_html = b_root.decode("utf-8")
+    for token in ("liveStreamChart", "liveEventsBody", "fltScope", "pushLiveStreamEvent", "renderLiveStreamPanel"):
+        assert token in root_html
+
+    # Before live fault, live_only=1 excludes 2025 benchmark archive rows
+    c_live0, _, b_live0, _ = dispatch_request(svc, "GET", "/alerts?live_only=1")
+    assert c_live0 == 200 and json.loads(b_live0.decode("utf-8"))["alerts"] == []
+
+    # Live observation anomaly must sort above seeded 2025 archive alerts even with an older timestamp
+    c_post, _, b_post, _ = dispatch_request(
+        svc,
+        "POST",
+        "/observations",
+        json.dumps(
+            {
+                "timestamp": "2024-01-01T00:00:00Z",
+                "station_id": "LIVE_STATION_01",
+                "temperature_c": 57.5,
+                "pressure_hpa": 988.0,
+                "relative_humidity_pct": 95.0,
+            }
+        ).encode("utf-8"),
+    )
+    assert c_post == 200 and json.loads(b_post.decode("utf-8"))["is_anomaly"] is True
+
+    c_top, _, b_top, _ = dispatch_request(svc, "GET", "/alerts?limit=5")
+    assert c_top == 200
+    top_alerts = json.loads(b_top.decode("utf-8"))["alerts"]
+    assert top_alerts[0]["station_id"] == "LIVE_STATION_01"
+
+    c_live1, _, b_live1, _ = dispatch_request(svc, "GET", "/alerts?live_only=1")
+    assert c_live1 == 200
+    live_rows = json.loads(b_live1.decode("utf-8"))["alerts"]
+    assert len(live_rows) == 1 and live_rows[0]["station_id"] == "LIVE_STATION_01"

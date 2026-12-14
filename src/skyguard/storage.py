@@ -420,10 +420,11 @@ class SkyGuardRepository:
         category: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
+        live_only: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[AlertRecord]:
-        """Query alerts with optional station, severity, status, category, and date filters."""
+        """Query alerts with optional station, severity, status, category, live_only, and date filters."""
         clauses: list[str] = []
         params: list[Any] = []
         if station_id:
@@ -444,12 +445,26 @@ class SkyGuardRepository:
         if end_time:
             clauses.append("timestamp <= ?")
             params.append(end_time)
+        if live_only:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM raw_observations ro "
+                "WHERE ro.station_id = alerts.station_id AND ro.timestamp = alerts.timestamp "
+                "AND ro.source_name = 'aws_anomaly_benchmark_2025.csv')"
+            )
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
             SELECT * FROM alerts
             {where_sql}
-            ORDER BY timestamp DESC, alert_id DESC
+            ORDER BY
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM raw_observations ro
+                    WHERE ro.station_id = alerts.station_id AND ro.timestamp = alerts.timestamp
+                    AND ro.source_name = 'aws_anomaly_benchmark_2025.csv'
+                ) THEN 1 ELSE 0 END ASC,
+                created_at DESC,
+                timestamp DESC,
+                alert_id DESC
             LIMIT ? OFFSET ?
         """
         params.extend([limit, offset])
@@ -518,6 +533,7 @@ class SkyGuardRepository:
         severity: str | None = None,
         status: str | None = None,
         category: str | None = None,
+        live_only: bool = False,
     ) -> str:
         """Export filtered alerts to CSV preserving original observed values and detection metadata."""
         alerts = self.query_alerts(
@@ -525,6 +541,7 @@ class SkyGuardRepository:
             severity=severity,
             status=status,
             category=category,
+            live_only=live_only,
             limit=10000,
         )
         buf = io.StringIO()
