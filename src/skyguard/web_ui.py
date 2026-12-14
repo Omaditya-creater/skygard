@@ -11,8 +11,8 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
-<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script defer src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <style>
   :root {
     /* Ink dark neutral ramp (unslop direction: night-shift meteorological observatory) */
@@ -449,6 +449,10 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
     padding: 0 10px;
     font-size: 12px;
   }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
 
   .presets { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   .result-box {
@@ -806,7 +810,7 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
 
     <section class="card">
       <h2>
-        <span>Recent anomaly alerts</span>
+        <span>Recent anomaly alerts <span id="alertsCountBadge" class="meta-text mono" style="margin-left:8px;"></span></span>
         <span class="controls">
           <select id="fltSeverity" aria-label="Filter severity" onchange="loadAlerts()">
             <option value="">All severities</option>
@@ -965,6 +969,10 @@ function escHtml(val) {
 function safeBadgeClass(val) {
   const s = String(val || '').toLowerCase();
   return ['critical', 'high', 'medium', 'low', 'none', 'healthy', 'degrading'].includes(s) ? s : 'none';
+}
+
+function fmtVal(val, fallback = '--') {
+  return (val === null || val === undefined || val === '') ? fallback : escHtml(val);
 }
 
 async function safeJson(res) {
@@ -1871,9 +1879,9 @@ async function uploadCsv() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ csv_text: text, source_name: file.name })
     });
-    const data = await res.json();
+    const data = await safeJson(res);
     if (!res.ok) {
-      box.innerHTML = `<span class="badge critical">CSV error</span> ${escHtml(data.error)}`;
+      box.innerHTML = `<span class="badge critical">CSV error</span> ${escHtml(data.error || res.status)}`;
       return;
     }
     const stationSummary = (data.stations || []).map(escHtml).join(', ');
@@ -1901,7 +1909,7 @@ async function loadMetricsAndStations(preferredStationId = null) {
   const sData = sRes.ok ? await safeJson(sRes) : {};
   const eData = eRes.ok ? await safeJson(eRes) : {};
   if (metaRes.ok && !sceneState.livePublicCluster) {
-    const metaJson = await metaRes.json();
+    const metaJson = await safeJson(metaRes);
     if (metaJson.stations && metaJson.stations.length) {
       sceneState.stations = metaJson.stations;
       if (window.__rebuild3DStations) window.__rebuild3DStations();
@@ -1987,8 +1995,21 @@ function applyStationHealthUi(h) {
 }
 
 function renderHealthCharts(rows) {
-  if (!window.Plotly || !rows) return;
+  if (!rows) return;
   const ts = rows.map(r => r.timestamp);
+  if (!window.Plotly) {
+    drawFallbackUploadChart(
+      document.getElementById('chartDiv'),
+      ts,
+      rows.map(r => r.temperature_c),
+      rows.map(r => r.imputed_temperature_c),
+      rows.map(r => Boolean(r.is_anomaly)),
+      'Temperature (°C)'
+    );
+    const p3d = document.getElementById('phase3dDiv');
+    if (p3d) p3d.innerHTML = '<div class="result-box">3D Plotly library unavailable offline; 2D time-series telemetry rendered above.</div>';
+    return;
+  }
   const normRows = rows.filter(r => !r.is_anomaly && r.temperature_c !== null && r.pressure_hpa !== null && r.relative_humidity_pct !== null);
   const anomRows = rows.filter(r => r.is_anomaly);
 
@@ -2092,6 +2113,12 @@ async function refreshStationView(update3d = true) {
   }
 }
 
+function resetAlertFilters() {
+  document.getElementById('fltSeverity').value = '';
+  document.getElementById('fltStatus').value = '';
+  loadAlerts();
+}
+
 async function loadAlerts() {
   const p = new URLSearchParams();
   const sev = document.getElementById('fltSeverity').value;
@@ -2099,30 +2126,58 @@ async function loadAlerts() {
   if (sev) p.set('severity', sev);
   if (st) p.set('status', st);
   p.set('limit', '50');
-  const res = await fetch('/alerts?' + p.toString());
-  if (!res.ok) return;
-  const data = await safeJson(res);
   const tbody = document.getElementById('alertsBody');
-  tbody.innerHTML = '';
-  for (const a of (data.alerts || [])) {
-    const obs = a.observed_values || {};
-    const imp = a.imputed_values || {};
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td class="mono">${escHtml((a.timestamp || '').slice(0, 16).replace('T', ' '))}</td>
-      <td class="mono">${escHtml(a.station_id)}</td>
-      <td><span class="badge ${safeBadgeClass(a.severity)}">${escHtml(a.severity)}</span></td>
-      <td>${escHtml(a.root_cause)}</td>
-      <td class="mono">${Math.round((a.confidence || 0) * 100)}%</td>
-      <td class="mono">${escHtml(obs.temperature_c ?? 'null')}°C / ${escHtml(obs.pressure_hpa ?? 'null')} / ${escHtml(obs.relative_humidity_pct ?? 'null')}%</td>
-      <td class="mono">${escHtml(imp.temperature_c)}°C / ${escHtml(imp.pressure_hpa)} / ${escHtml(imp.relative_humidity_pct)}%</td>
-      <td>${escHtml(a.explanation)}</td>
-      <td class="mono">${escHtml(a.status)}</td>
-      <td style="white-space:nowrap;">
-        <button class="secondary compact" onclick="updateAlert(${Number(a.alert_id)}, 'acknowledged')">Ack</button>
-        <button class="ok compact" onclick="updateAlert(${Number(a.alert_id)}, 'resolved')">Resolve</button>
-      </td>`;
-    tbody.appendChild(tr);
+  const countBadge = document.getElementById('alertsCountBadge');
+  try {
+    const res = await fetch('/alerts?' + p.toString());
+    const data = await safeJson(res);
+    if (!res.ok) {
+      if (countBadge) countBadge.textContent = 'error loading alerts';
+      tbody.innerHTML = `<tr><td colspan="10" class="meta-text" style="padding:16px;text-align:center;">Failed to load alerts (${escHtml(data.error || res.status)}). <button class="secondary compact" style="margin-left:8px;" onclick="loadAlerts()">Retry</button></td></tr>`;
+      return;
+    }
+    const alerts = data.alerts || [];
+    const filterParts = [];
+    if (sev) filterParts.push(`severity: ${sev}`);
+    if (st) filterParts.push(`status: ${st}`);
+    if (countBadge) {
+      countBadge.textContent = `${alerts.length} shown` + (filterParts.length ? ` (${filterParts.join(', ')})` : '');
+    }
+    tbody.innerHTML = '';
+    if (!alerts.length) {
+      const resetBtn = (sev || st)
+        ? ' <button class="secondary compact" style="margin-left:8px;" onclick="resetAlertFilters()">Show all alerts</button>'
+        : '';
+      tbody.innerHTML = `<tr><td colspan="10" class="meta-text" style="padding:18px;text-align:center;">No anomaly alerts found${filterParts.length ? ' for ' + escHtml(filterParts.join(' & ')) : ' yet'}.${resetBtn}</td></tr>`;
+      return;
+    }
+    for (const a of alerts) {
+      const obs = a.observed_values || {};
+      const imp = a.imputed_values || {};
+      const statusLower = String(a.status || 'new').toLowerCase();
+      const canAck = statusLower === 'new';
+      const canResolve = statusLower !== 'resolved';
+      const statusCls = statusLower === 'resolved' ? 'healthy' : (statusLower === 'acknowledged' ? 'low' : 'medium');
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td class="mono">${escHtml((a.timestamp || '').slice(0, 16).replace('T', ' '))}</td>
+        <td class="mono">${escHtml(a.station_id)}</td>
+        <td><span class="badge ${safeBadgeClass(a.severity)}">${escHtml(a.severity)}</span></td>
+        <td>${escHtml(a.root_cause)}</td>
+        <td class="mono">${Math.round((a.confidence || 0) * 100)}%</td>
+        <td class="mono">${fmtVal(obs.temperature_c)}°C / ${fmtVal(obs.pressure_hpa)} / ${fmtVal(obs.relative_humidity_pct)}%</td>
+        <td class="mono">${fmtVal(imp.temperature_c)}°C / ${fmtVal(imp.pressure_hpa)} / ${fmtVal(imp.relative_humidity_pct)}%</td>
+        <td>${escHtml(a.explanation)}</td>
+        <td><span class="badge ${statusCls}">${escHtml(statusLower)}</span></td>
+        <td style="white-space:nowrap;">
+          <button class="secondary compact" ${canAck ? '' : 'disabled'} onclick="updateAlert(${Number(a.alert_id)}, 'acknowledged')">Ack</button>
+          <button class="ok compact" ${canResolve ? '' : 'disabled'} onclick="updateAlert(${Number(a.alert_id)}, 'resolved')">Resolve</button>
+        </td>`;
+      tbody.appendChild(tr);
+    }
+  } catch (err) {
+    if (countBadge) countBadge.textContent = 'offline';
+    tbody.innerHTML = `<tr><td colspan="10" class="meta-text" style="padding:16px;text-align:center;">Could not fetch alerts (${escHtml(err)}). <button class="secondary compact" style="margin-left:8px;" onclick="loadAlerts()">Retry</button></td></tr>`;
   }
 }
 
@@ -2173,7 +2228,7 @@ async function refreshAll(notify = false, update3d = true, preferredStationId = 
   if (notify) showToast('Telemetry refreshed');
 }
 
-(async function boot() {
+async function boot() {
   const bootFailsafe = setTimeout(() => finishBoot(), 4000);
   try {
     setBoot(25, 'Initializing spatial mesh...');
@@ -2191,7 +2246,12 @@ async function refreshAll(notify = false, update3d = true, preferredStationId = 
     clearTimeout(bootFailsafe);
     finishBoot();
   }
-})();
+}
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', () => { boot(); });
+} else {
+  boot();
+}
 </script>
 </body>
 </html>

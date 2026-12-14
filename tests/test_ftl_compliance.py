@@ -771,5 +771,9 @@ def test_public_weather_offline_relay_and_ui_stream_guards(tmp_path: Path) -> No
         "healthChartsDirty",
         "safeJson",
         "applyStationHealthUi",
+        "alertsCountBadge",
+        "resetAlertFilters",
+        "Show all alerts",
+        "fmtVal",
     ):
         assert token in html
