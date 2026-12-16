@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-MODEL_VERSION: str = "skyguard-hybrid-1.1.0"
+MODEL_VERSION: str = "skyguard-hybrid-2.0.0"
 
 
 class RootCause(str, Enum):

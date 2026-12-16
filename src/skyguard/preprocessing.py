@@ -28,6 +28,31 @@ class PreprocessedFrame:
     sentinel_mask: pd.Series
 
 
+def sanitize_sensor_frame(
+    df: pd.DataFrame,
+    sentinel_values: tuple[float, ...] = (-999.0, -999.9, -99.9, 9999.0),
+    fallbacks: tuple[tuple[str, float], ...] = (("temp", 15.0), ("pres", 1013.25), ("rhum", 70.0)),
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+    """Coerce sensors to numeric, mask NaNs and sentinels cleanly, and gap-fill short outages."""
+    numeric_raw = df[list(CORE_PARAMETERS)].apply(pd.to_numeric, errors="coerce")
+    missing_mask = numeric_raw.isna().any(axis=1)
+
+    sentinel_mask = pd.Series(False, index=df.index)
+    for col in CORE_PARAMETERS:
+        for sv in sentinel_values:
+            sentinel_mask = sentinel_mask | numeric_raw[col].eq(sv).fillna(False)
+
+    clean_num = numeric_raw.copy()
+    for col in CORE_PARAMETERS:
+        for sv in sentinel_values:
+            clean_num.loc[clean_num[col] == sv, col] = np.nan
+
+    safe_num = clean_num.ffill(limit=2).bfill(limit=2)
+    for col, fallback in fallbacks:
+        safe_num[col] = safe_num[col].fillna(fallback)
+    return clean_num, safe_num, missing_mask, sentinel_mask
+
+
 class DataPreprocessor:
     """Encapsulates AWS missing-value handling, time feature encoding, and feature scaling."""
 
@@ -40,21 +65,10 @@ class DataPreprocessor:
         """Flag missing/sentinel telemetry, safely fill short gaps, and encode cyclic time."""
         work = df.copy()
         time_col = parse_utc_timestamps(work["time"])
-
-        missing_mask = work[list(CORE_PARAMETERS)].isna().any(axis=1)
-        sentinel_mask = pd.Series(False, index=work.index)
-        for col in CORE_PARAMETERS:
-            for sv in self.config.sentinel_values:
-                sentinel_mask = sentinel_mask | (work[col] == sv)
-
-        clean_num = work[list(CORE_PARAMETERS)].apply(pd.to_numeric, errors="coerce")
-        for col in CORE_PARAMETERS:
-            for sv in self.config.sentinel_values:
-                clean_num.loc[clean_num[col] == sv, col] = np.nan
-
-        safe_num = clean_num.ffill(limit=2).bfill(limit=2)
-        for col, fallback in (("temp", 15.0), ("pres", 1013.25), ("rhum", 70.0)):
-            safe_num[col] = safe_num[col].fillna(fallback)
+        clean_num, safe_num, missing_mask, sentinel_mask = sanitize_sensor_frame(
+            work,
+            sentinel_values=self.config.sentinel_values,
+        )
 
         hour = time_col.dt.hour + time_col.dt.minute / 60.0
         doy = time_col.dt.day_of_year.astype(float)

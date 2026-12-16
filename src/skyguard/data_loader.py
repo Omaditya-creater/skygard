@@ -100,6 +100,29 @@ def load_aws_network(dataset_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     return df, meta
 
 
+def _weighted_row_median(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Compute outlier-resistant weighted median across peer stations per timestamp."""
+    out = np.full(values.shape[0], np.nan, dtype=float)
+    for i in range(values.shape[0]):
+        row = values[i]
+        mask = ~np.isnan(row)
+        if not mask.any():
+            continue
+        vals = row[mask]
+        wts = weights[mask]
+        if vals.size == 1 or np.all(wts <= 0.0):
+            out[i] = float(np.median(vals))
+            continue
+        order = np.argsort(vals)
+        vals_s = vals[order]
+        wts_s = wts[order]
+        cum_w = np.cumsum(wts_s)
+        cutoff = 0.5 * cum_w[-1]
+        pos = int(np.searchsorted(cum_w, cutoff, side="left"))
+        out[i] = float(vals_s[min(pos, len(vals_s) - 1)])
+    return out
+
+
 def build_aligned_station_frame(
     network_df: pd.DataFrame,
     meta_df: pd.DataFrame,
@@ -107,23 +130,33 @@ def build_aligned_station_frame(
 ) -> pd.DataFrame:
     """Align target station with inverse-distance-weighted spatial neighbor consensus.
 
-    Returns a clean hourly dataframe for ``target_station`` containing only ``temp``,
-    ``pres``, ``rhum`` and neighbor summary columns (``nbr_temp_median``,
-    ``nbr_pres_median``, ``nbr_rhum_median``, ``nbr_temp_std``, etc.).
+    Uses station distance metadata (``1 / max(d_km, 5.0)``) to compute an outlier-resistant
+    weighted median consensus alongside neighbor dispersion and pre-interpolation peer counts.
     """
     df = network_df.copy()
     df["station"] = df["station"].astype(str)
     df["time"] = parse_utc_timestamps(df["time"])
+    df = df.drop_duplicates(subset=["station", "time"], keep="first").sort_values(["station", "time"])
 
     target = df[df["station"] == target_station].set_index("time").sort_index()
-    # Reindex to a strict 1-hour grid so missing timestamps are explicit
     full_idx = pd.date_range(target.index.min(), target.index.max(), freq="1h", tz="UTC")
     target = target.reindex(full_idx)
     target["station"] = target_station
     target.index.name = "time"
 
-    # Forward-fill occasional single-hour missingness in raw target ONLY for clean baseline
-    # Wait: keep raw values intact so genuine gaps can be inspected; fill neighbor table cleanly.
+    dist_lookup: dict[str, float] = {}
+    if not meta_df.empty and {"station_id", "distance_from_target_km"}.issubset(meta_df.columns):
+        for _, mrow in meta_df.iterrows():
+            dist_lookup[str(mrow["station_id"])] = float(mrow["distance_from_target_km"])
+    elif not meta_df.empty and {"station_id", "latitude", "longitude"}.issubset(meta_df.columns):
+        tmeta = meta_df[meta_df["station_id"].astype(str) == target_station]
+        if not tmeta.empty:
+            tlat, tlon = float(tmeta.iloc[0]["latitude"]), float(tmeta.iloc[0]["longitude"])
+            for _, mrow in meta_df.iterrows():
+                dist_lookup[str(mrow["station_id"])] = haversine_km(
+                    tlat, tlon, float(mrow["latitude"]), float(mrow["longitude"])
+                )
+
     neighbors = df[df["station"] != target_station].copy()
     pivots = {
         param: neighbors.pivot(index="time", columns="station", values=param).reindex(full_idx)
@@ -134,7 +167,11 @@ def build_aligned_station_frame(
     for param, piv in pivots.items():
         # Interpolate minor gaps (<3h) in neighbors for reliable consensus reference
         piv_clean = piv.interpolate(method="linear", limit=3)
-        out[f"nbr_{param}_median"] = piv_clean.median(axis=1)
+        weights = np.array(
+            [1.0 / max(5.0, dist_lookup.get(str(sid), 25.0)) for sid in piv_clean.columns],
+            dtype=float,
+        )
+        out[f"nbr_{param}_median"] = _weighted_row_median(piv_clean.to_numpy(dtype=float), weights)
         out[f"nbr_{param}_std"] = piv_clean.std(axis=1).fillna(0.5)
         out[f"nbr_{param}_count"] = piv.notna().sum(axis=1)
 

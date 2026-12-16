@@ -28,6 +28,11 @@ wheels/*.whl
 
 # OS, machine-local install state & logs
 .gemini/ecc-install-state.json
+.licenses/
 .DS_Store
 Thumbs.db
 *.log
+
+# Large local PDF corpus & >100 MB archives (indices & BibTeX stay tracked)
+docs/*.zip
+docs/SkyGuard_AI_Research_Papers/**/*.pdf

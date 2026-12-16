@@ -11,6 +11,8 @@ from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
+    fbeta_score,
+    matthews_corrcoef,
     precision_score,
     recall_score,
     roc_auc_score,
@@ -35,6 +37,11 @@ class EvaluationSummary:
     weather_false_alarms: int
     weather_event_hours: int
     baseline_comparison: dict[str, float]
+    mcc: float = 0.0
+    f05: float = 0.0
+    f2: float = 0.0
+    prc_random_baseline: float = 0.0
+    pr_auc_lift: float = 0.0
 
 
 def run_threshold_rolling_baseline(
@@ -95,6 +102,9 @@ def evaluate_predictions(
                 "precision": round(float(precision_score(t_mask, p_mask, zero_division=0)), 4),
                 "recall": round(float(recall_score(t_mask, p_mask, zero_division=0)), 4),
                 "f1": round(float(f1_score(t_mask, p_mask, zero_division=0)), 4),
+                "mcc": round(float(matthews_corrcoef(t_mask, p_mask)), 4)
+                if len(np.unique(t_mask)) > 1 and len(np.unique(p_mask)) > 1
+                else 0.0,
                 "support": float(int(t_mask.sum())),
             }
 
@@ -128,6 +138,16 @@ def evaluate_predictions(
         "baseline_weather_false_alarms": float(b_weather_fa),
     }
 
+    pos_rate = float(np.mean(y_true)) if len(y_true) > 0 else 0.0
+    mcc = (
+        float(matthews_corrcoef(y_true, y_pred))
+        if len(np.unique(y_true)) > 1 and len(np.unique(y_pred)) > 1
+        else 0.0
+    )
+    f05 = float(fbeta_score(y_true, y_pred, beta=0.5, zero_division=0))
+    f2 = float(fbeta_score(y_true, y_pred, beta=2.0, zero_division=0))
+    pr_lift = (pr_auc / pos_rate) if pos_rate > 1e-6 else 0.0
+
     return EvaluationSummary(
         precision=round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
         recall=round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
@@ -141,6 +161,11 @@ def evaluate_predictions(
         weather_false_alarms=weather_false_alarms,
         weather_event_hours=int(we_mask.sum()),
         baseline_comparison=baseline_comparison,
+        mcc=round(mcc, 4),
+        f05=round(f05, 4),
+        f2=round(f2, 4),
+        prc_random_baseline=round(pos_rate, 5),
+        pr_auc_lift=round(pr_lift, 2),
     )
 
 

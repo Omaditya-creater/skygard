@@ -10,7 +10,7 @@ services:
       - key: PYTHON_VERSION
         value: "3.12.10"
       - key: SKYGUARD_MODEL_VERSION
-        value: skyguard-hybrid-1.1.0
+        value: skyguard-hybrid-2.0.0
       - key: SKYGUARD_MAX_UPLOAD_MB
         value: "25"
       - key: OMP_NUM_THREADS

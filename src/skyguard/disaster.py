@@ -54,6 +54,10 @@ class DisasterAssessment:
     dew_point_c: float
     trust_score: float
     advisory_message: str
+    heat_regime: str = "MODERATE"
+    hi_uncertainty_c: float = 0.72
+    nwp_obs_weight: float = 1.0
+    secondary_hazards: tuple[str, ...] = ()
 
 
 def compute_heat_index_c(temp_c: float, rhum_pct: float) -> float:
@@ -120,25 +124,37 @@ def assess_disaster_readiness(
     td = float(compute_dew_point_c(pd.Series([safe_t]), pd.Series([safe_rh])).iloc[0])
     hi = compute_heat_index_c(safe_t, safe_rh)
     tw = compute_wet_bulb_c(safe_t, safe_rh)
+    heat_regime = (
+        "DRY_EVAPORATIVE"
+        if safe_t >= 27.0 and hi < safe_t
+        else "SULTRY_HUMID"
+        if safe_t >= 27.0
+        else "MODERATE"
+    )
+    # Rothfusz (1990) ±1.3 deg F (±0.72 C) polynomial bound widens out of [80F, 115F]
+    hi_uncertainty_c = 1.15 if safe_t > 46.1 else 0.72
 
     if is_anomaly:
         raw_t = np.nan if temp_c is None else float(temp_c)
         raw_p = np.nan if pres_hpa is None else float(pres_hpa)
+        raw_t_str = f"{raw_t:.1f} C" if not np.isnan(raw_t) else "NaN"
+        raw_p_str = f"{raw_p:.1f} hPa" if not np.isnan(raw_p) else "NaN"
         would_trigger_false_alarm = (
-            (not np.isnan(raw_t) and raw_t >= 40.0 and raw_t < 900.0)
+            (not np.isnan(raw_t) and 40.0 <= raw_t < 900.0)
             or (not np.isnan(raw_p) and 850.0 <= raw_p <= 996.0)
             or pres_roc_3h <= -4.5
         )
+        nwp_obs_weight = round(max(0.0, 1.0 - confidence), 3)
         if would_trigger_false_alarm:
             hazard = HazardType.FALSE_DISASTER_PREVENTED
             msg = (
-                f"QUARANTINED {cause_str}: Blocked false disaster spike (raw T={raw_t:.1f} C, P={raw_p:.1f} hPa). "
+                f"QUARANTINED {cause_str}: Blocked false disaster spike (raw T={raw_t_str}, P={raw_p_str}). "
                 f"Routing self-healed estimate (T={imputed_temp_c:.1f} C, P={imputed_pres_hpa:.1f} hPa, RH={imputed_rhum_pct:.0f}%) to IMD feed."
             )
         else:
             hazard = HazardType.SENSOR_BLIND_SPOT_MITIGATED
             msg = (
-                f"MITIGATED {cause_str}: Raw sensor quarantined; maintaining coastal/regional situational awareness "
+                f"MITIGATED {cause_str}: Raw sensor quarantined; maintaining regional situational awareness "
                 f"via neighbor-reconstructed estimate (T={imputed_temp_c:.1f} C, P={imputed_pres_hpa:.1f} hPa)."
             )
         return DisasterAssessment(
@@ -151,89 +167,111 @@ def assess_disaster_readiness(
             dew_point_c=round(td, 2),
             trust_score=round(max(0.05, 1.0 - confidence), 3),
             advisory_message=msg,
+            heat_regime=heat_regime,
+            hi_uncertainty_c=hi_uncertainty_c,
+            nwp_obs_weight=nwp_obs_weight,
         )
 
-    # Trusted observation (normal or verified multi-station weather event)
-    # 1. Cyclone / Deep Depression Pressure Drop
+    # Evaluate all co-occurring hazards and pick highest IMD severity (never mask RED by ORANGE)
+    candidates: list[tuple[int, int, IMDAlertColor, HazardType, str]] = []
     if safe_p <= 992.0 or pres_roc_3h <= -7.0:
-        return DisasterAssessment(
-            station_id=station_id,
-            imd_alert_color=IMDAlertColor.RED,
-            hazard_type=HazardType.CYCLONE_PRESSURE_DROP,
-            assimilation_action=AssimilationAction.TRUST_EMERGENCY,
-            heat_index_c=hi,
-            wet_bulb_c=tw,
-            dew_point_c=round(td, 2),
-            trust_score=round(confidence, 3),
-            advisory_message=(
-                f"IMD RED WARNING (Cyclonic/Deep Depression): Verified pressure={safe_p:.1f} hPa "
-                f"(3h tendency {pres_roc_3h:+.1f} hPa), RH={safe_rh:.0f}%. Activate coastal response."
-            ),
+        candidates.append(
+            (
+                3,
+                0,
+                IMDAlertColor.RED,
+                HazardType.CYCLONE_PRESSURE_DROP,
+                (
+                    f"IMD RED WARNING (Cyclonic/Deep Depression): Verified pressure={safe_p:.1f} hPa "
+                    f"(3h tendency {pres_roc_3h:+.1f} hPa), RH={safe_rh:.0f}%. Activate coastal response."
+                ),
+            )
         )
-    if safe_p <= 998.0 or pres_roc_3h <= -4.5:
-        return DisasterAssessment(
-            station_id=station_id,
-            imd_alert_color=IMDAlertColor.ORANGE,
-            hazard_type=HazardType.CYCLONE_PRESSURE_DROP,
-            assimilation_action=AssimilationAction.TRUST_EMERGENCY,
-            heat_index_c=hi,
-            wet_bulb_c=tw,
-            dew_point_c=round(td, 2),
-            trust_score=round(confidence, 3),
-            advisory_message=(
-                f"IMD ORANGE ALERT (Depression Watch): Rapid barometric fall ({pres_roc_3h:+.1f} hPa/3h, "
-                f"P={safe_p:.1f} hPa) confirmed across stations."
-            ),
+    elif safe_p <= 998.0 or pres_roc_3h <= -4.5:
+        candidates.append(
+            (
+                2,
+                0,
+                IMDAlertColor.ORANGE,
+                HazardType.CYCLONE_PRESSURE_DROP,
+                (
+                    f"IMD ORANGE ALERT (Depression Watch): Rapid barometric fall ({pres_roc_3h:+.1f} hPa/3h, "
+                    f"P={safe_p:.1f} hPa) confirmed across stations."
+                ),
+            )
         )
 
-    # 2. Heatwave & Wet-Bulb Thermal Stress
     if safe_t >= 45.0 or hi >= 48.0 or tw >= 32.0:
-        return DisasterAssessment(
-            station_id=station_id,
-            imd_alert_color=IMDAlertColor.RED,
-            hazard_type=HazardType.HEATWAVE_HAZARD,
-            assimilation_action=AssimilationAction.TRUST_EMERGENCY,
-            heat_index_c=hi,
-            wet_bulb_c=tw,
-            dew_point_c=round(td, 2),
-            trust_score=round(confidence, 3),
-            advisory_message=(
-                f"IMD RED HEATWAVE WARNING: Verified T={safe_t:.1f} C, Heat Index={hi:.1f} C, "
-                f"Wet-Bulb={tw:.1f} C. Issue severe heat emergency & outdoor-work halt."
-            ),
+        candidates.append(
+            (
+                3,
+                1,
+                IMDAlertColor.RED,
+                HazardType.HEATWAVE_HAZARD,
+                (
+                    f"IMD RED HEATWAVE WARNING ({heat_regime}): Verified T={safe_t:.1f} C, Heat Index={hi:.1f}±{hi_uncertainty_c:.2f} C, "
+                    f"Wet-Bulb={tw:.1f} C (5-kt shaded baseline; sun/calm winds amplify stress)."
+                ),
+            )
         )
-    if safe_t >= 40.0 or hi >= 41.0 or tw >= 29.5:
-        return DisasterAssessment(
-            station_id=station_id,
-            imd_alert_color=IMDAlertColor.ORANGE,
-            hazard_type=HazardType.HEATWAVE_HAZARD,
-            assimilation_action=AssimilationAction.TRUST_EMERGENCY,
-            heat_index_c=hi,
-            wet_bulb_c=tw,
-            dew_point_c=round(td, 2),
-            trust_score=round(confidence, 3),
-            advisory_message=(
-                f"IMD ORANGE HEAT ALERT: Verified T={safe_t:.1f} C, Heat Index={hi:.1f} C, "
-                f"Wet-Bulb={tw:.1f} C. Advise heat-mitigation measures."
-            ),
+    elif safe_t >= 40.0 or hi >= 41.0 or tw >= 29.5:
+        candidates.append(
+            (
+                2,
+                1,
+                IMDAlertColor.ORANGE,
+                HazardType.HEATWAVE_HAZARD,
+                (
+                    f"IMD ORANGE HEAT ALERT ({heat_regime}): Verified T={safe_t:.1f} C, Heat Index={hi:.1f}±{hi_uncertainty_c:.2f} C, "
+                    f"Wet-Bulb={tw:.1f} C. Advise heat-mitigation measures."
+                ),
+            )
+        )
+    elif safe_t >= 37.0 or hi >= 38.0:
+        candidates.append(
+            (
+                1,
+                1,
+                IMDAlertColor.YELLOW,
+                HazardType.HEATWAVE_HAZARD,
+                f"IMD YELLOW HEAT ADVISORY ({heat_regime}): Elevated thermal load T={safe_t:.1f} C, Heat Index={hi:.1f} C.",
+            )
         )
 
-    # 3. Severe Convective Storm / Cloudburst Precursor
     depression = safe_t - td
     if (pres_roc_3h <= -2.5 and safe_rh >= 82.0 and depression <= 3.5) or (temp_roc_1h <= -4.5 and safe_rh >= 78.0):
+        candidates.append(
+            (
+                2,
+                2,
+                IMDAlertColor.ORANGE,
+                HazardType.CONVECTIVE_STORM_RISK,
+                (
+                    f"IMD ORANGE SQUALL/STORM ALERT: Verified convective shift (dT_1h={temp_roc_1h:+.1f} C, "
+                    f"dP_3h={pres_roc_3h:+.1f} hPa, RH={safe_rh:.0f}%, Td={td:.1f} C)."
+                ),
+            )
+        )
+
+    nwp_obs_weight = round(float(np.clip(confidence, 0.5, 1.0)), 3)
+    if candidates:
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        _, _, top_color, top_hazard, top_msg = candidates[0]
+        secondary = tuple(c[3].value for c in candidates[1:] if c[3] != top_hazard)
         return DisasterAssessment(
             station_id=station_id,
-            imd_alert_color=IMDAlertColor.ORANGE,
-            hazard_type=HazardType.CONVECTIVE_STORM_RISK,
+            imd_alert_color=top_color,
+            hazard_type=top_hazard,
             assimilation_action=AssimilationAction.TRUST_EMERGENCY,
             heat_index_c=hi,
             wet_bulb_c=tw,
             dew_point_c=round(td, 2),
             trust_score=round(confidence, 3),
-            advisory_message=(
-                f"IMD ORANGE SQUALL/STORM ALERT: Verified convective shift (dT_1h={temp_roc_1h:+.1f} C, "
-                f"dP_3h={pres_roc_3h:+.1f} hPa, RH={safe_rh:.0f}%, Td={td:.1f} C)."
-            ),
+            advisory_message=top_msg,
+            heat_regime=heat_regime,
+            hi_uncertainty_c=hi_uncertainty_c,
+            nwp_obs_weight=nwp_obs_weight,
+            secondary_hazards=secondary,
         )
 
     return DisasterAssessment(
@@ -246,6 +284,9 @@ def assess_disaster_readiness(
         dew_point_c=round(td, 2),
         trust_score=round(confidence, 3),
         advisory_message="IMD GREEN (No Warning): Verified sensor telemetry assimilated cleanly into forecast pipeline.",
+        heat_regime=heat_regime,
+        hi_uncertainty_c=hi_uncertainty_c,
+        nwp_obs_weight=nwp_obs_weight,
     )
 
 

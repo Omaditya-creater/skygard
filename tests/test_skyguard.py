@@ -260,3 +260,82 @@ def test_lstm_attention_bptt_gradient_check_and_early_stop() -> None:
     assert ae_es.stopped_early is True
     assert len(ae_es.loss_history) == 4
     assert ae_es.lr_history[-1] < ae_es.lr_history[0]
+
+
+def test_paper_upgrades_calibration_physics_and_hazard_ranking(tmp_path: Path) -> None:
+    """Verify AEKR enhancement, EWMA/CUSUM calm immunity, Mahalanobis, SHAP accuracy, & ESP32 ring fix."""
+    from skyguard.disaster import IMDAlertColor, assess_disaster_readiness
+    from skyguard.features import compute_vapor_pressure_hpa
+    from skyguard.preprocessing import sanitize_sensor_frame
+
+    # 1. String-encoded sentinel detection (preprocessing fix) & Alduchov-Eskridge (1996) Eq. 26 pressure coupling
+    raw_df = _make_synthetic_clean_aws(60)
+    raw_df["temp"] = raw_df["temp"].astype(object)
+    raw_df.loc[5, "temp"] = "-999.9"
+    clean_num, _, _, sent_mask = sanitize_sensor_frame(raw_df)
+    assert bool(sent_mask.iloc[5]) is True
+    assert bool(pd.isna(clean_num.loc[5, "temp"])) is True
+
+    es_lo, _ = compute_vapor_pressure_hpa(pd.Series([25.0]), pd.Series([60.0]), pd.Series([900.0]))
+    es_hi, _ = compute_vapor_pressure_hpa(pd.Series([25.0]), pd.Series([60.0]), pd.Series([1050.0]))
+    assert float(es_hi.iloc[0]) > float(es_lo.iloc[0])
+
+    # 2. Saturated calm plateau negative control must NOT raise false FROZEN_SENSOR alert,
+    # while true 15-hour drift ramp triggers CALIBRATION_DRIFT cleanly and passes SHAP local accuracy
+    train_df = _make_synthetic_clean_aws(320)
+    detector = SkyGuardDetector().fit(train_df)
+    diag = detector.get_model_diagnostics()
+    assert 0.5 <= float(diag["rf_fault_oob_score"]) <= 1.0
+
+    test_df = _make_synthetic_clean_aws(120)
+    # Saturated night (rows 30..41): flat 98% across target & neighbors
+    test_df.loc[30:41, "rhum"] = 98.0
+    test_df.loc[30:41, "nbr_rhum_median"] = 97.5
+    test_df.loc[30:41, "nbr_rhum_std"] = 0.7
+    # Progressive temp drift ramp (rows 70..109)
+    for k, idx in enumerate(range(70, 110)):
+        test_df.loc[idx, "temp"] = float(test_df.loc[idx, "temp"]) + 4.5 * ((k + 1) / 40.0)
+
+    pred = detector.predict_dataframe(test_df, compute_shap=True)
+    assert bool(pred.loc[41, "is_anomaly_pred"]) is False
+    assert bool(pred.loc[108, "is_anomaly_pred"]) is True
+    assert pred.loc[108, "root_cause_pred"] == RootCause.CALIBRATION_DRIFT.value
+    assert "lstm_mahalanobis" in pred.columns
+
+    # Verify SHAP local accuracy on a single extracted row
+    lstm_res = detector.lstm_ae.score(test_df)
+    feats = extract_features(test_df, detector.bounds, detector.config, lstm_recon=lstm_res)
+    row_x = feats.iloc[[108]]
+    p_rf = float(detector.fault_clf.predict_proba(row_x)[0, 1])
+    assert detector.explainer is not None
+    assert detector.explainer.check_local_accuracy(row_x, p_rf) < 1e-4
+
+    # 3. Co-occurring RED heatwave must NOT be masked by ORANGE pressure depression
+    co_hazard = assess_disaster_readiness(
+        station_id="TEST01",
+        temp_c=46.2,
+        pres_hpa=996.0,
+        rhum_pct=42.0,
+        imputed_temp_c=46.2,
+        imputed_pres_hpa=996.0,
+        imputed_rhum_pct=42.0,
+        is_anomaly=False,
+        root_cause=RootCause.NORMAL,
+        confidence=0.95,
+        pres_roc_3h=-5.0,
+    )
+    assert co_hazard.imd_alert_color == IMDAlertColor.RED
+    assert "CYCLONE_PRESSURE_DROP" in co_hazard.secondary_hazards
+    assert 0.5 <= co_hazard.nwp_obs_weight <= 1.0
+
+    # 4. ESP32 sketch uses fixed circular write_idx + Serial.flush() + honest held-out split
+    edge = export_esp32_edge_model(
+        train_df,
+        output_header_path=tmp_path / "m.h",
+        sketch_path=tmp_path / "sketch.ino",
+    )
+    sketch_txt = (tmp_path / "sketch.ino").read_text(encoding="utf-8")
+    assert "write_idx = (write_idx + 1) % WINDOW_SIZE" in sketch_txt
+    assert "Serial.flush();" in sketch_txt
+    assert edge.estimated_latency_us > 0.0
+    assert edge.eval_split in {"heldout_chronological", "train_fallback"}

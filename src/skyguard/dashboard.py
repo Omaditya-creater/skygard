@@ -34,6 +34,7 @@ def build_dashboard(
     """Create a multi-panel interactive HTML dashboard and save it to ``output_html``."""
     df = predictions_df.copy()
     df["time"] = parse_utc_timestamps(df["time"])
+    df = df.sort_values("time").reset_index(drop=True)
 
     # Compute global SHAP importance over flagged anomalies (capped at 150 rows for speed)
     anom_rows = df[df["is_anomaly_pred"]]
@@ -41,11 +42,17 @@ def build_dashboard(
     shap_bar_vals: list[float] = []
     if len(anom_rows) > 0 and detector.explainer is not None:
         lstm_recon = detector.lstm_ae.score(df) if detector.lstm_ae.is_fitted else None
-        feats = extract_features(df, detector.bounds, detector.config, lstm_recon=lstm_recon)
+        feats = extract_features(
+            df,
+            detector.bounds,
+            detector.config,
+            lstm_recon=lstm_recon,
+            spatial_offsets=detector._spatial_baseline_offset,
+        )
         sample_idx = anom_rows.index[:150]
         shap_mat = detector.explainer.explain_batch(feats.loc[sample_idx])
         mean_abs = np.abs(shap_mat).mean(axis=0)
-        top_order = np.argsort(mean_abs)[::-1][:10]
+        top_order = np.argsort(mean_abs)[::-1][:12]
         shap_bar_labels = [FEATURE_DISPLAY_NAMES.get(FEATURE_COLUMNS[i], FEATURE_COLUMNS[i]) for i in top_order][::-1]
         shap_bar_vals = [round(float(mean_abs[i]), 4) for i in top_order][::-1]
 
@@ -275,10 +282,10 @@ def build_dashboard(
 
     kpi_subtitle = (
         f"Station {health_report.station} ({health_report.overall_status.value}: {health_report.overall_score}%) | "
-        f"Isolation Forest + LSTM Autoencoder + SHAP | "
-        f"Precision: {metrics.get('precision', 0.0):.3f} | Recall: {metrics.get('recall', 0.0):.3f} | "
+        f"Hybrid iForest+GBDT+RF+LSTM-AE | "
+        f"P: {metrics.get('precision', 0.0):.3f} | R: {metrics.get('recall', 0.0):.3f} | "
         f"F1: {metrics.get('f1', 0.0):.3f} | PR-AUC: {metrics.get('pr_auc', 0.0):.3f} | "
-        f"Weather Event False Alarms: {int(metrics.get('weather_false_alarms', 0))}"
+        f"MCC: {metrics.get('mcc', 0.0):.3f} | Weather FA: {int(metrics.get('weather_false_alarms', 0))}"
     )
 
     fig.update_layout(

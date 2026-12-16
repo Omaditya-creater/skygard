@@ -13,7 +13,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 import pandas as pd
@@ -21,6 +21,7 @@ import pandas as pd
 from skyguard.config import MODEL_VERSION, RuntimeConfig
 from skyguard.detector import SkyGuardDetector
 from skyguard.disaster import assess_disaster_readiness, build_disaster_scenario
+from skyguard.features import FEATURE_COLUMNS
 from skyguard.ingestion import (
     SchemaValidationError,
     build_multi_station_frames,
@@ -54,13 +55,18 @@ class SkyGuardService:
         self.dashboard_html_path = dashboard_html_path
         self.project_root = project_root
         self._station_engines: dict[str, RealTimeStreamEngine] = {}
+        self._station_locks: dict[str, threading.RLock] = {}
         self._engines_lock = threading.RLock()
 
-    def _get_engine(self, station_id: str) -> RealTimeStreamEngine:
+    def _get_engine_with_lock(self, station_id: str) -> tuple[RealTimeStreamEngine, threading.RLock]:
         with self._engines_lock:
             if station_id not in self._station_engines:
                 self._station_engines[station_id] = RealTimeStreamEngine(self.detector, window_hours=72)
-            return self._station_engines[station_id]
+                self._station_locks[station_id] = threading.RLock()
+            return self._station_engines[station_id], self._station_locks[station_id]
+
+    def _get_engine(self, station_id: str) -> RealTimeStreamEngine:
+        return self._get_engine_with_lock(station_id)[0]
 
     def upload_csv_text(self, csv_text: str, source_name: str = "upload.csv") -> dict[str, Any]:
         """Validate, store raw observations immutably, run multi-station inference, and persist alerts."""
@@ -84,7 +90,9 @@ class SkyGuardService:
 
         for sid, pframe in pred_frames.items():
             total_alerts += self.repository.save_detection_results(pframe, model_version=self.config.model_version)
-            self._get_engine(sid).warm_up(pframe)
+            engine, st_lock = self._get_engine_with_lock(sid)
+            with st_lock:
+                engine.warm_up(pframe)
 
             anom_mask = pframe["is_anomaly_pred"].astype(bool)
             n_rows = len(pframe)
@@ -108,23 +116,25 @@ class SkyGuardService:
                 for rc, cnt in pframe.loc[anom_mask, "root_cause_pred"].astype(str).value_counts().items():
                     root_cause_counts[str(rc)] = root_cause_counts.get(str(rc), 0) + int(cnt)
 
-                for _, r in pframe.loc[anom_mask].head(120 - len(uploaded_anomalies)).iterrows():
-                    uploaded_anomalies.append(
-                        {
-                            "timestamp": pd.Timestamp(r["time"]).isoformat(),
-                            "station_id": sid,
-                            "severity": str(r["severity"]).lower(),
-                            "root_cause": str(r["root_cause_pred"]),
-                            "confidence": round(float(r["confidence"]), 3),
-                            "temperature_c": None if pd.isna(r["temp"]) else round(float(r["temp"]), 2),
-                            "pressure_hpa": None if pd.isna(r["pres"]) else round(float(r["pres"]), 2),
-                            "relative_humidity_pct": None if pd.isna(r["rhum"]) else round(float(r["rhum"]), 2),
-                            "imputed_temperature_c": round(float(r["imputed_temp"]), 2),
-                            "imputed_pressure_hpa": round(float(r["imputed_pres"]), 2),
-                            "imputed_relative_humidity_pct": round(float(r["imputed_rhum"]), 2),
-                            "explanation": str(r["shap_explanation"] or r["reason"]),
-                        }
-                    )
+                remaining = max(0, 120 - len(uploaded_anomalies))
+                if remaining > 0:
+                    for _, r in pframe.loc[anom_mask].head(remaining).iterrows():
+                        uploaded_anomalies.append(
+                            {
+                                "timestamp": pd.Timestamp(r["time"]).isoformat(),
+                                "station_id": sid,
+                                "severity": str(r["severity"]).lower(),
+                                "root_cause": str(r["root_cause_pred"]),
+                                "confidence": round(float(r["confidence"]), 3),
+                                "temperature_c": None if pd.isna(r["temp"]) else round(float(r["temp"]), 2),
+                                "pressure_hpa": None if pd.isna(r["pres"]) else round(float(r["pres"]), 2),
+                                "relative_humidity_pct": None if pd.isna(r["rhum"]) else round(float(r["rhum"]), 2),
+                                "imputed_temperature_c": round(float(r["imputed_temp"]), 2),
+                                "imputed_pressure_hpa": round(float(r["imputed_pres"]), 2),
+                                "imputed_relative_humidity_pct": round(float(r["imputed_rhum"]), 2),
+                                "explanation": str(r["shap_explanation"] or r["reason"]),
+                            }
+                        )
 
             # Preserve all anomaly points and uniformly cap normal points at 720 for responsive plotting
             if n_rows > 720:
@@ -172,8 +182,9 @@ class SkyGuardService:
         raw_df = pd.DataFrame([norm])
         self.repository.save_raw_observations(raw_df, source_name="stream_api")
 
-        engine = self._get_engine(sid)
-        res, latency_ms = engine.process_observation(norm, compute_shap_on_alert=True)
+        engine, st_lock = self._get_engine_with_lock(sid)
+        with st_lock:
+            res, latency_ms = engine.process_observation(norm, compute_shap_on_alert=True)
         pres_roc_3h = float(payload.get("pres_roc_3h_hint", res.pres_roc_3h))
         disaster = assess_disaster_readiness(
             station_id=sid,
@@ -241,6 +252,10 @@ class SkyGuardService:
                 "heat_index_c": disaster.heat_index_c,
                 "wet_bulb_c": disaster.wet_bulb_c,
                 "dew_point_c": disaster.dew_point_c,
+                "heat_regime": disaster.heat_regime,
+                "hi_uncertainty_c": disaster.hi_uncertainty_c,
+                "nwp_obs_weight": disaster.nwp_obs_weight,
+                "secondary_hazards": list(disaster.secondary_hazards),
                 "trust_score": disaster.trust_score,
                 "advisory_message": disaster.advisory_message,
             },
@@ -296,6 +311,10 @@ class SkyGuardService:
             "heat_index_c": assessment.heat_index_c,
             "wet_bulb_c": assessment.wet_bulb_c,
             "dew_point_c": assessment.dew_point_c,
+            "heat_regime": assessment.heat_regime,
+            "hi_uncertainty_c": assessment.hi_uncertainty_c,
+            "nwp_obs_weight": assessment.nwp_obs_weight,
+            "secondary_hazards": list(assessment.secondary_hazards),
             "trust_score": assessment.trust_score,
             "quarantined_faults": quarantined_count,
             "advisory_message": assessment.advisory_message,
@@ -529,7 +548,7 @@ def dispatch_request(
         m_health = re.fullmatch(r"/stations/([^/]+)/health", path)
         if m_health:
             try:
-                return _json_resp(HTTPStatus.OK, service.get_station_health(m_health.group(1)))
+                return _json_resp(HTTPStatus.OK, service.get_station_health(unquote(m_health.group(1))))
             except KeyError as exc:
                 return _json_resp(HTTPStatus.NOT_FOUND, {"error": str(exc)})
         if path == "/alerts":
@@ -658,7 +677,7 @@ def dispatch_request(
                         {"error": f"Public Weather API unreachable: {exc}"},
                     )
             return _json_resp(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
-        except (SchemaValidationError, json.JSONDecodeError) as exc:
+        except (SchemaValidationError, json.JSONDecodeError, UnicodeDecodeError, pd.errors.ParserError) as exc:
             return _json_resp(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
 
     if method == "PATCH":
@@ -789,7 +808,7 @@ def build_default_service(project_root: Path) -> SkyGuardService:
         repo.register_model(
             model_version=cfg.model_version,
             training_rows=len(train_slice),
-            feature_schema=[],
+            feature_schema=list(FEATURE_COLUMNS),
             metrics=report_payload,
         )
 

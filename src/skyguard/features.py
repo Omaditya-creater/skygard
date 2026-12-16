@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 def compute_dew_point_c(temp_c: pd.Series, rhum_pct: pd.Series) -> pd.Series:
-    """Compute dew point temperature (deg C) using the August-Roche-Magnus formula."""
+    """Compute dew point temperature (deg C) using Alduchov-Eskridge (1996) AEKR Magnus constants."""
     a = 17.625
     b = 243.04
     rh_clipped = rhum_pct.clip(lower=1.0, upper=100.0)
@@ -23,11 +23,44 @@ def compute_dew_point_c(temp_c: pd.Series, rhum_pct: pd.Series) -> pd.Series:
     return (b * gamma) / (a - gamma)
 
 
-def compute_vapor_pressure_hpa(temp_c: pd.Series, rhum_pct: pd.Series) -> tuple[pd.Series, pd.Series]:
-    """Compute saturation (es) and actual (ea) water vapor pressure in hPa."""
-    es = 6.112 * np.exp((17.67 * temp_c) / (temp_c + 243.5))
+def compute_vapor_pressure_hpa(
+    temp_c: pd.Series,
+    rhum_pct: pd.Series,
+    pressure_hpa: pd.Series | None = None,
+) -> tuple[pd.Series, pd.Series]:
+    """Compute moist-air saturation (es) and actual (ea) vapor pressure (hPa).
+
+    Follows Alduchov & Eskridge (1996) AEKR over water (Eqs. 25-26) with
+    pressure-dependent moist-air enhancement factor ``f_w(p) = 1.00071 * exp(4.5e-6 * p)``.
+    """
+    es_pure = 6.1094 * np.exp((17.625 * temp_c) / (temp_c + 243.04))
+    p_series = pressure_hpa.clip(lower=500.0, upper=1100.0) if pressure_hpa is not None else 1013.25
+    enhancement = 1.00071 * np.exp(4.5e-6 * p_series)
+    es = es_pure * enhancement
     ea = es * (rhum_pct.clip(lower=0.0, upper=100.0) / 100.0)
     return es, ea
+
+
+def _causal_ewma_and_cusum(
+    residual: pd.Series,
+    scale: pd.Series,
+    alpha: float = 0.20,
+    k: float = 0.65,
+    decay: float = 0.93,
+) -> tuple[pd.Series, pd.Series]:
+    """Compute causal EWMA bias and forgetting two-sided CUSUM drift statistic."""
+    ewma = residual.ewm(alpha=alpha, adjust=False).mean().fillna(0.0)
+    z_arr = np.clip((residual / scale.clip(lower=0.25)).to_numpy(dtype=float), -5.0, 5.0)
+    s_pos = 0.0
+    s_neg = 0.0
+    out = np.zeros(len(z_arr), dtype=float)
+    for i, z in enumerate(z_arr):
+        if np.isnan(z):
+            z = 0.0
+        s_pos = max(0.0, decay * s_pos + z - k)
+        s_neg = max(0.0, decay * s_neg - z - k)
+        out[i] = max(s_pos, s_neg)
+    return ewma, pd.Series(out, index=residual.index, dtype=float)
 
 
 def _consecutive_equal_streak(series: pd.Series) -> pd.Series:
@@ -67,10 +100,12 @@ BASE_FEATURE_COLUMNS: tuple[str, ...] = (
     "temp_frozen_streak",
     "pres_frozen_streak",
     "rhum_frozen_streak",
-    # Multivariate atmospheric physics
+    # Multivariate atmospheric physics & thermodynamic consistency
     "dew_point_c",
     "dew_point_depression_c",
     "vapor_pressure_hpa",
+    "dew_point_spatial_diff",
+    "rhum_phys_residual",
     # Spatial consistency (station minus neighbor median)
     "temp_spatial_diff",
     "pres_spatial_diff",
@@ -78,17 +113,26 @@ BASE_FEATURE_COLUMNS: tuple[str, ...] = (
     "temp_spatial_z",
     "pres_spatial_z",
     "rhum_spatial_z",
-    # 24h & 48h rolling spatial residual bias (calibration drift indicator)
+    # 24h & 48h rolling + causal EWMA / two-sided CUSUM calibration drift statistics
     "temp_drift_24h",
     "pres_drift_24h",
     "rhum_drift_24h",
     "temp_drift_48h",
     "pres_drift_48h",
     "rhum_drift_48h",
-    # Neighbor dynamics (to separate real fronts from frozen/faulty local sensor)
+    "temp_ewma_diff",
+    "pres_ewma_diff",
+    "rhum_ewma_diff",
+    "temp_cusum",
+    "pres_cusum",
+    "rhum_cusum",
+    # Neighbor dynamics & local-to-peer variance ratios (Supriyatna flatline disambiguation)
     "nbr_temp_std_6h",
     "nbr_pres_std_6h",
     "nbr_rhum_std_6h",
+    "temp_var_ratio_6h",
+    "pres_var_ratio_6h",
+    "rhum_var_ratio_6h",
     # Deterministic physics/communication guardrail flags
     "missing_flag",
     "sentinel_flag",
@@ -102,6 +146,7 @@ LSTM_FEATURE_COLUMNS: tuple[str, ...] = (
     "lstm_temp_err",
     "lstm_pres_err",
     "lstm_rhum_err",
+    "lstm_mahalanobis",
 )
 
 FEATURE_COLUMNS: tuple[str, ...] = (*BASE_FEATURE_COLUMNS, *LSTM_FEATURE_COLUMNS)
@@ -133,6 +178,8 @@ FEATURE_DISPLAY_NAMES: dict[str, str] = {
     "dew_point_c": "Magnus Dew Point (deg C)",
     "dew_point_depression_c": "Dew Point Depression (T - Td)",
     "vapor_pressure_hpa": "Actual Vapor Pressure (hPa)",
+    "dew_point_spatial_diff": "Spatial Dew Point Divergence (deg C)",
+    "rhum_phys_residual": "Clausius-Clapeyron RH Physics Residual (%)",
     "temp_spatial_diff": "Spatial Temp Divergence (deg C)",
     "pres_spatial_diff": "Spatial Pressure Divergence (hPa)",
     "rhum_spatial_diff": "Spatial Humidity Divergence (%)",
@@ -145,9 +192,18 @@ FEATURE_DISPLAY_NAMES: dict[str, str] = {
     "temp_drift_48h": "48h Temp Calibration Drift Bias",
     "pres_drift_48h": "48h Pressure Calibration Drift Bias",
     "rhum_drift_48h": "48h Humidity Calibration Drift Bias",
+    "temp_ewma_diff": "EWMA Temp Spatial Residual (deg C)",
+    "pres_ewma_diff": "EWMA Pressure Spatial Residual (hPa)",
+    "rhum_ewma_diff": "EWMA Humidity Spatial Residual (%)",
+    "temp_cusum": "Temp CUSUM Drift Statistic",
+    "pres_cusum": "Pressure CUSUM Drift Statistic",
+    "rhum_cusum": "Humidity CUSUM Drift Statistic",
     "nbr_temp_std_6h": "Neighbor 6h Temp Volatility",
     "nbr_pres_std_6h": "Neighbor 6h Pressure Volatility",
     "nbr_rhum_std_6h": "Neighbor 6h Humidity Volatility",
+    "temp_var_ratio_6h": "Temp Local-to-Neighbor Variance Ratio",
+    "pres_var_ratio_6h": "Pressure Local-to-Neighbor Variance Ratio",
+    "rhum_var_ratio_6h": "Humidity Local-to-Neighbor Variance Ratio",
     "missing_flag": "Missing/NaN Telemetry Flag",
     "sentinel_flag": "Datalogger Sentinel Code Flag",
     "bounds_flag": "WMO Physical Bounds Violation",
@@ -157,6 +213,7 @@ FEATURE_DISPLAY_NAMES: dict[str, str] = {
     "lstm_temp_err": "LSTM Temp Reconstruction Error",
     "lstm_pres_err": "LSTM Pressure Reconstruction Error",
     "lstm_rhum_err": "LSTM Humidity Reconstruction Error",
+    "lstm_mahalanobis": "LSTM Multivariate Mahalanobis Distance",
 }
 
 
@@ -165,6 +222,7 @@ def extract_features(
     bounds: PhysicsBounds | None = None,
     config: DetectorConfig | None = None,
     lstm_recon: LSTMReconstructionResult | None = None,
+    spatial_offsets: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Compute the full physics-informed feature matrix from an aligned AWS dataframe.
 
@@ -218,10 +276,10 @@ def extract_features(
         | (feats["rhum_roc_1h"].abs() > bounds.max_rhum_roc_pct_per_hr)
     )
 
-    # Multivariate thermodynamics
+    # Multivariate thermodynamics (Alduchov-Eskridge 1996 Eq. 25-26)
     safe_temp_for_td = safe_num["temp"].clip(lower=-60.0, upper=65.0)
     dew_point = compute_dew_point_c(safe_temp_for_td, safe_num["rhum"])
-    _, ea = compute_vapor_pressure_hpa(safe_temp_for_td, safe_num["rhum"])
+    es_local, ea = compute_vapor_pressure_hpa(safe_temp_for_td, safe_num["rhum"], safe_num["pres"])
     feats["dew_point_c"] = dew_point
     feats["dew_point_depression_c"] = safe_num["temp"] - dew_point
     feats["vapor_pressure_hpa"] = ea
@@ -232,7 +290,22 @@ def extract_features(
         | (feats["dew_point_depression_c"] < -0.5)
     )
 
-    # Spatial consistency against neighbor consensus (falls back to 24h rolling self-reference)
+    if {"nbr_temp_median", "nbr_rhum_median"}.issubset(work.columns):
+        nbr_t = work["nbr_temp_median"].fillna(safe_num["temp"]).clip(lower=-60.0, upper=65.0)
+        nbr_r = work["nbr_rhum_median"].fillna(safe_num["rhum"]).clip(lower=1.0, upper=100.0)
+        nbr_p = work["nbr_pres_median"].fillna(safe_num["pres"]) if "nbr_pres_median" in work.columns else safe_num["pres"]
+        nbr_td = compute_dew_point_c(nbr_t, nbr_r)
+        _, nbr_ea = compute_vapor_pressure_hpa(nbr_t, nbr_r, nbr_p)
+        expected_rhum = (100.0 * nbr_ea / es_local.clip(lower=0.1)).clip(lower=1.0, upper=100.0)
+        feats["dew_point_spatial_diff"] = dew_point - nbr_td
+        feats["rhum_phys_residual"] = safe_num["rhum"] - expected_rhum
+    else:
+        feats["dew_point_spatial_diff"] = 0.0
+        feats["rhum_phys_residual"] = 0.0
+
+    # Spatial consistency, causal EWMA/CUSUM drift bank & local-to-peer variance ratios
+    var_eps = {"temp": 0.04, "pres": 0.02, "rhum": 0.50}
+    cusum_scale = {"temp": 1.35, "pres": 1.40, "rhum": 6.50}
     for col in CORE_PARAMETERS:
         nbr_med_col = f"nbr_{col}_median"
         nbr_std_col = f"nbr_{col}_std"
@@ -250,7 +323,15 @@ def extract_features(
             feats[f"{col}_drift_48h"] = spatial_diff.rolling(
                 config.drift_window_hours, min_periods=6
             ).mean().fillna(0.0)
-            feats[f"nbr_{col}_std_6h"] = nbr_med.rolling(6, min_periods=1).std().fillna(0.0)
+            offset = float(spatial_offsets.get(col, 0.0)) if spatial_offsets else 0.0
+            ewma_d, cusum_s = _causal_ewma_and_cusum(
+                spatial_diff - offset,
+                nbr_std.clip(lower=cusum_scale[col]),
+            )
+            feats[f"{col}_ewma_diff"] = ewma_d
+            feats[f"{col}_cusum"] = cusum_s
+            nbr_vol_6h = nbr_med.rolling(6, min_periods=1).std().fillna(0.0)
+            feats[f"nbr_{col}_std_6h"] = nbr_vol_6h
         else:
             self_med = safe_num[col].rolling(24, min_periods=1).median()
             self_std = safe_num[col].rolling(24, min_periods=1).std().fillna(1.0).clip(lower=0.5)
@@ -261,7 +342,15 @@ def extract_features(
             feats[f"{col}_drift_48h"] = drift_self.rolling(
                 config.drift_window_hours, min_periods=6
             ).mean().fillna(0.0)
-            feats[f"nbr_{col}_std_6h"] = self_std
+            ewma_d, cusum_s = _causal_ewma_and_cusum(drift_self, self_std.clip(lower=cusum_scale[col]))
+            feats[f"{col}_ewma_diff"] = ewma_d
+            feats[f"{col}_cusum"] = cusum_s
+            nbr_vol_6h = self_std
+            feats[f"nbr_{col}_std_6h"] = nbr_vol_6h
+
+        local_var = feats[f"{col}_std_6h"] ** 2
+        peer_var = nbr_vol_6h**2 + var_eps[col]
+        feats[f"{col}_var_ratio_6h"] = (local_var / peer_var).clip(lower=0.0, upper=10.0)
 
     feats["missing_flag"] = missing_mask.astype(float)
     feats["sentinel_flag"] = sentinel_mask.astype(float)
@@ -274,6 +363,11 @@ def extract_features(
         feats["lstm_temp_err"] = lstm_recon.temp_err
         feats["lstm_pres_err"] = lstm_recon.pres_err
         feats["lstm_rhum_err"] = lstm_recon.rhum_err
+        feats["lstm_mahalanobis"] = (
+            lstm_recon.mahalanobis_score
+            if lstm_recon.mahalanobis_score is not None
+            else lstm_recon.recon_mse
+        )
     else:
         for lcol in LSTM_FEATURE_COLUMNS:
             feats[lcol] = 0.0

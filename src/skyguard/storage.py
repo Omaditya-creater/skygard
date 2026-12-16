@@ -161,6 +161,13 @@ class SkyGuardRepository:
                     feature_schema TEXT NOT NULL,
                     metrics_json TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_alerts_status_sev_time
+                    ON alerts (status, severity, created_at);
+                CREATE INDEX IF NOT EXISTS idx_raw_source_time
+                    ON raw_observations (source_name, timestamp);
+                CREATE INDEX IF NOT EXISTS idx_anom_station_time
+                    ON anomaly_results (station_id, is_anomaly, timestamp);
                 """
             )
 

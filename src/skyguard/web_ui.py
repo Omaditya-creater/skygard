@@ -1140,8 +1140,10 @@ function updateDisasterBanner(da) {
     `IMD ${(da.imd_alert_color || 'green').toUpperCase()} (${da.hazard_type || 'NONE'}) · Assimilation Gate: ${da.assimilation_action || 'TRUST_RAW'}`;
   document.getElementById('imdMsg').textContent = da.advisory_message || '';
   if (da.heat_index_c !== undefined) {
+    const wt = da.nwp_obs_weight !== undefined ? ` · NWP Weight: ${da.nwp_obs_weight}` : '';
+    const reg = da.heat_regime ? ` · ${da.heat_regime}` : '';
     document.getElementById('imdThermal').textContent =
-      `Heat Index: ${da.heat_index_c} °C · Wet-Bulb: ${da.wet_bulb_c} °C · Dew Pt: ${da.dew_point_c} °C`;
+      `Heat Index: ${da.heat_index_c}±${da.hi_uncertainty_c ?? 0.72} °C · Wet-Bulb: ${da.wet_bulb_c} °C · Dew Pt: ${da.dew_point_c} °C${reg}${wt}`;
   }
 }
 
@@ -1237,7 +1239,15 @@ function initThreeScene(container) {
   let shockwave = null;
 
   function rebuildStations() {
-    while (towersGroup.children.length) towersGroup.remove(towersGroup.children[0]);
+    while (towersGroup.children.length) {
+      const child = towersGroup.children[0];
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) {
+        if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+        else child.material.dispose();
+      }
+      towersGroup.remove(child);
+    }
     const pts = projectStationsLocal();
     const targetPt = pts.find(p => p.isTarget) || pts[0];
     linkMat = new THREE.LineBasicMaterial({ color: 0x4cc38a, transparent: true, opacity: 0.72 });
@@ -1293,6 +1303,8 @@ function initThreeScene(container) {
   let t = 0;
   function animate() {
     requestAnimationFrame(animate);
+    const tabEl = document.getElementById('tabLive');
+    if (document.hidden || (tabEl && !tabEl.classList.contains('active'))) return;
     t += 0.016;
     if (!sceneState.dragging) sceneState.yaw += 0.002;
 
@@ -1365,6 +1377,8 @@ function initFallbackCanvas3D(container) {
 
   function frame() {
     requestAnimationFrame(frame);
+    const tabEl = document.getElementById('tabLive');
+    if (document.hidden || (tabEl && !tabEl.classList.contains('active'))) return;
     t += 0.025;
     if (!sceneState.dragging) sceneState.yaw += 0.003;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1610,38 +1624,46 @@ function renderLiveStreamPanel() {
     return;
   }
 
+  // Group Temperature lines per station so round-robin polling across clusters doesn't draw cross-station jumps
+  const palette = ['#38bdf8', '#a78bfa', '#f59e0b', '#34d399', '#f472b6'];
+  const stationIds = [...new Set(liveStreamHistory.map(r => r.station_id))];
+  const traces = stationIds.map((sid, idx) => {
+    const sub = liveStreamHistory.filter(r => r.station_id === sid);
+    const col = palette[idx % palette.length];
+    return {
+      x: sub.map(r => r.timestamp),
+      y: sub.map(r => r.temp),
+      text: sub.map(r => `${r.station_id} · RH ${fmtVal(r.rhum)}% · ${r.root_cause || 'NORMAL'}`),
+      name: `${sid} (°C)`,
+      type: 'scatter',
+      mode: 'lines+markers',
+      line: { color: col, width: 2 },
+      marker: { size: 6, color: col }
+    };
+  });
+
+  traces.push({
+    x: xs,
+    y: liveStreamHistory.map(r => r.rhum),
+    name: 'Humidity (%)',
+    yaxis: 'y2',
+    type: 'scatter',
+    mode: 'markers',
+    marker: { size: 5, color: '#2dd4bf', opacity: 0.75 }
+  });
+
   const anomIdx = isAnom.map((f, i) => f ? i : -1).filter(i => i >= 0);
-  Plotly.react(chartEl, [
-    {
-      x: xs,
-      y: temps,
-      text: labels,
-      name: 'Live Temp (°C)',
-      type: 'scatter',
-      mode: 'lines+markers',
-      line: { color: '#38bdf8', width: 2 },
-      marker: { size: 6, color: '#38bdf8' }
-    },
-    {
-      x: xs,
-      y: liveStreamHistory.map(r => r.rhum),
-      name: 'Humidity (%)',
-      yaxis: 'y2',
-      type: 'scatter',
-      mode: 'lines+markers',
-      line: { color: '#2dd4bf', width: 1.4, dash: 'dot' },
-      marker: { size: 4, color: '#2dd4bf' }
-    },
-    {
-      x: anomIdx.map(i => xs[i]),
-      y: anomIdx.map(i => temps[i] ?? impTemps[i]),
-      text: anomIdx.map(i => labels[i]),
-      name: 'Fault Detected',
-      type: 'scatter',
-      mode: 'markers',
-      marker: { color: '#e5484d', size: 10, symbol: 'diamond' }
-    }
-  ], {
+  traces.push({
+    x: anomIdx.map(i => xs[i]),
+    y: anomIdx.map(i => temps[i] ?? impTemps[i]),
+    text: anomIdx.map(i => labels[i]),
+    name: 'Fault Detected',
+    type: 'scatter',
+    mode: 'markers',
+    marker: { color: '#e5484d', size: 10, symbol: 'diamond' }
+  });
+
+  Plotly.react(chartEl, traces, {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: '#07080d',
     font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
@@ -1809,9 +1831,11 @@ function drawFallbackUploadChart(container, xLabels, obsVals, impVals, isAnom, u
   ctx.setLineDash([4, 4]);
   ctx.lineWidth = 1.5;
   ctx.beginPath();
+  let impStarted = false;
   impVals.forEach((v, i) => {
-    if (v === null || !Number.isFinite(v)) return;
-    if (i === 0) ctx.moveTo(xPos(i), yPos(v)); else ctx.lineTo(xPos(i), yPos(v));
+    if (v === null || v === undefined || !Number.isFinite(v)) { impStarted = false; return; }
+    if (!impStarted) { ctx.moveTo(xPos(i), yPos(v)); impStarted = true; }
+    else ctx.lineTo(xPos(i), yPos(v));
   });
   ctx.stroke();
   ctx.setLineDash([]);
@@ -1821,11 +1845,19 @@ function drawFallbackUploadChart(container, xLabels, obsVals, impVals, isAnom, u
   ctx.beginPath();
   let started = false;
   obsVals.forEach((v, i) => {
-    if (v === null || !Number.isFinite(v)) { started = false; return; }
+    if (v === null || v === undefined || !Number.isFinite(v)) { started = false; return; }
     if (!started) { ctx.moveTo(xPos(i), yPos(v)); started = true; }
     else ctx.lineTo(xPos(i), yPos(v));
   });
   ctx.stroke();
+
+  if (xLabels.length >= 2) {
+    ctx.fillStyle = '#7a8296';
+    ctx.font = '10px IBM Plex Mono, monospace';
+    ctx.fillText(String(xLabels[0]).slice(0, 16), pad.l, canvas.height - 8);
+    const endLbl = String(xLabels[xLabels.length - 1]).slice(0, 16);
+    ctx.fillText(endLbl, Math.max(pad.l + 120, pad.l + w - 108), canvas.height - 8);
+  }
 
   if (obsVals.length <= 24) {
     obsVals.forEach((v, i) => {
@@ -2110,24 +2142,32 @@ async function loadMetricsAndStations(preferredStationId = null) {
     const baseF1 = ((b.baseline_f1 || 0) * 100).toFixed(1);
     const deltaF1 = ((m.f1 - (b.baseline_f1 || 0)) * 100).toFixed(1);
 
+    const mccVal = typeof m.mcc === 'number' ? m.mcc.toFixed(3) : '--';
+    const f05Val = typeof m.f05 === 'number' ? (m.f05 * 100).toFixed(1) + '%' : '--';
+    const f2Val = typeof m.f2 === 'number' ? (m.f2 * 100).toFixed(1) + '%' : '--';
+    const prLift = typeof m.pr_auc_lift === 'number' ? `${m.pr_auc_lift}x` : '--';
+
     document.getElementById('kpiPerf').textContent = `${f1Pct}% / ${prAuc}`;
-    document.getElementById('kpiPerfSub').textContent = `Precision ${precPct}% · Recall ${recPct}% · ROC ${rocAuc}`;
+    document.getElementById('kpiPerfSub').textContent = `P ${precPct}% · R ${recPct}% · MCC ${mccVal} · ROC ${rocAuc}`;
     document.getElementById('kpiWeatherFA').textContent = `${m.weather_false_alarms || 0} / ${m.weather_event_hours || 0}`;
     document.getElementById('kpiBaseline').textContent = `Baseline made ${b.baseline_weather_false_alarms || 0} false alarms`;
     document.getElementById('evalSummary').innerHTML = `
       <div class="eval-item"><div class="kpi-lbl">Precision / Recall / F1</div><div class="kpi-val">${precPct}% · ${recPct}% · ${f1Pct}%</div></div>
-      <div class="eval-item"><div class="kpi-lbl">ROC-AUC / PR-AUC</div><div class="kpi-val">${rocAuc} · ${typeof m.pr_auc === 'number' ? m.pr_auc.toFixed(4) : '--'}</div></div>
+      <div class="eval-item"><div class="kpi-lbl">MCC / F0.5 / F2</div><div class="kpi-val">${mccVal} · ${f05Val} · ${f2Val}</div></div>
+      <div class="eval-item"><div class="kpi-lbl">ROC-AUC / PR-AUC (Lift)</div><div class="kpi-val">${rocAuc} · ${typeof m.pr_auc === 'number' ? m.pr_auc.toFixed(4) : '--'} (${prLift})</div></div>
       <div class="eval-item"><div class="kpi-lbl">vs Threshold baseline</div><div class="kpi-val">${baseF1}% (+${deltaF1} pts)</div></div>
       <div class="eval-item"><div class="kpi-lbl">Imputation RMSE (T / P / RH)</div><div class="kpi-val">${imp.temp ?? '--'} °C · ${imp.pres ?? '--'} hPa · ${imp.rhum ?? '--'}%</div></div>
     `;
   }
 
   if (eData && eData.node_count !== undefined) {
+    const latText = eData.estimated_latency_us ? `${eData.estimated_latency_us} us · ${eData.estimated_energy_uj ?? '--'} uJ` : 'Local ESP32 node';
+    const prText = eData.edge_pr_auc ? `PR-AUC ${Number(eData.edge_pr_auc).toFixed(3)} · MCC ${Number(eData.edge_mcc || 0).toFixed(3)}` : 'Zero dynamic alloc';
     document.getElementById('edgeKpis').innerHTML = `
-      <div class="card"><div class="kpi-lbl">Model footprint</div><div class="kpi-val">${eData.estimated_flash_bytes} B</div><div class="meta-text">Flash (~1 KB)</div></div>
-      <div class="card"><div class="kpi-lbl">RAM usage</div><div class="kpi-val">${eData.estimated_ram_bytes} B</div><div class="meta-text">Zero dynamic alloc</div></div>
+      <div class="card"><div class="kpi-lbl">Model footprint</div><div class="kpi-val">${eData.estimated_flash_bytes} B</div><div class="meta-text">Flash (~1.5 KB)</div></div>
+      <div class="card"><div class="kpi-lbl">RAM usage</div><div class="kpi-val">${eData.estimated_ram_bytes} B</div><div class="meta-text">${prText}</div></div>
       <div class="card"><div class="kpi-lbl">Tree size</div><div class="kpi-val">${eData.node_count} nodes</div><div class="meta-text">Max depth ${eData.tree_depth}</div></div>
-      <div class="card"><div class="kpi-lbl">Edge F1 score</div><div class="kpi-val">${(eData.edge_binary_f1 * 100).toFixed(1)}%</div><div class="meta-text">Local ESP32 node</div></div>
+      <div class="card"><div class="kpi-lbl">Edge held-out F1</div><div class="kpi-val">${(eData.edge_binary_f1 * 100).toFixed(1)}%</div><div class="meta-text">${latText}</div></div>
     `;
     document.getElementById('edgePreview').textContent = eData.header_preview || '';
   }

@@ -89,6 +89,11 @@ def run_full_pipeline(
         "f1": eval_sum.f1,
         "roc_auc": eval_sum.roc_auc,
         "pr_auc": eval_sum.pr_auc,
+        "mcc": eval_sum.mcc,
+        "f05": eval_sum.f05,
+        "f2": eval_sum.f2,
+        "prc_random_baseline": eval_sum.prc_random_baseline,
+        "pr_auc_lift": eval_sum.pr_auc_lift,
         "false_positive_rate_clean": eval_sum.false_positive_rate_clean,
         "mean_detection_delay_hours": eval_sum.mean_detection_delay_hours,
         "root_cause_accuracy_on_anomalies": round(root_cause_acc, 4),
@@ -98,8 +103,9 @@ def run_full_pipeline(
         "true_anomaly_rows": float(int(y_true.sum())),
     }
 
-    # 3. Evaluate self-healing imputation RMSE on detected anomalous rows
+    # 3. Evaluate self-healing imputation RMSE on detected AND all true anomalous rows
     imputation_rmse: dict[str, float] = {}
+    imputation_rmse_all_true: dict[str, float] = {}
     det_anom = pred_df["is_anomaly_pred"].to_numpy()
     for col in ("temp", "pres", "rhum"):
         clean_col = f"clean_{col}"
@@ -108,6 +114,11 @@ def run_full_pipeline(
             imputation_rmse[col] = round(float(np.sqrt(np.mean(err**2))), 3)
         else:
             imputation_rmse[col] = 0.0
+        if anom_mask.any() and clean_col in test_bench.columns:
+            err_all = pred_df.loc[anom_mask, f"imputed_{col}"] - test_bench.loc[anom_mask, clean_col]
+            imputation_rmse_all_true[col] = round(float(np.sqrt(np.mean(err_all**2))), 3)
+        else:
+            imputation_rmse_all_true[col] = 0.0
 
     # 4. Real-time streaming simulation around the prompt 55 C spike episode
     prompt_matches = test_bench.index[test_bench["episode_id"].str.contains("PROMPT", na=False)].tolist()
@@ -133,7 +144,8 @@ def run_full_pipeline(
         sketch_path=project_root / "firmware" / "esp32_skyguard" / "esp32_skyguard.ino",
     )
 
-    # 7. Persist immutable raw observations, alerts, and model registry in SQLite (SAD section 7)
+    # 7. Persist trained detector cache, immutable raw observations, alerts, and model registry
+    detector.save_model_cache(outputs_dir / "skyguard_model.joblib")
     runtime_cfg = RuntimeConfig.from_env(project_root)
     repo = SkyGuardRepository(runtime_cfg.db_path)
     repo.save_raw_observations(test_bench, source_name="aws_anomaly_benchmark_2025.csv")
@@ -162,11 +174,14 @@ def run_full_pipeline(
         "per_category_metrics": eval_sum.per_category_metrics,
         "baseline_comparison": eval_sum.baseline_comparison,
         "imputation_rmse": imputation_rmse,
+        "imputation_rmse_all_true": imputation_rmse_all_true,
+        "model_diagnostics": detector.get_model_diagnostics(),
         "lstm_autoencoder": {
             "seq_len": detector.lstm_ae.seq_len,
             "hidden_dim": detector.lstm_ae.hidden_dim,
             "latent_dim": detector.lstm_ae.latent_dim,
             "use_attention": detector.lstm_ae.use_attention,
+            "reverse_decode": detector.lstm_ae.reverse_decode,
             "max_epochs": detector.lstm_ae.epochs,
             "epochs_ran": len(detector.lstm_ae.loss_history),
             "best_epoch": detector.lstm_ae.best_epoch,
@@ -199,6 +214,11 @@ def run_full_pipeline(
             "estimated_flash_bytes": edge_report.estimated_flash_bytes,
             "estimated_ram_bytes": edge_report.estimated_ram_bytes,
             "edge_binary_f1": edge_report.edge_binary_f1,
+            "edge_pr_auc": edge_report.edge_pr_auc,
+            "edge_mcc": edge_report.edge_mcc,
+            "estimated_latency_us": edge_report.estimated_latency_us,
+            "estimated_energy_uj": edge_report.estimated_energy_uj,
+            "eval_split": edge_report.eval_split,
         },
     }
     report_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")

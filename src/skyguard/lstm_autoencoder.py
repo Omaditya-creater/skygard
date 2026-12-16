@@ -8,8 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
-from skyguard.config import CORE_PARAMETERS
-from skyguard.preprocessing import parse_utc_timestamps
+from skyguard.preprocessing import parse_utc_timestamps, sanitize_sensor_frame
 
 LSTM_INPUT_COLUMNS: tuple[str, ...] = ("temp", "pres", "rhum", "hour_sin", "hour_cos")
 
@@ -25,6 +24,15 @@ def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
     return np.asarray(exps / np.sum(exps, axis=axis, keepdims=True), dtype=float)
 
 
+def _orthogonal_block(dim: int, rng: np.random.Generator) -> np.ndarray:
+    """Create an orthonormal square initializer matrix via QR decomposition (Bahdanau 2014)."""
+    mat = rng.normal(0.0, 1.0, (dim, dim))
+    q, r = np.linalg.qr(mat)
+    diag = np.sign(np.diag(r))
+    diag[diag == 0.0] = 1.0
+    return np.asarray(q * diag, dtype=float)
+
+
 class _LSTMCell:
     """Vectorized LSTM layer supporting forward pass and exact BPTT."""
 
@@ -32,10 +40,10 @@ class _LSTMCell:
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         scale_x = np.sqrt(1.0 / max(1, input_dim))
-        scale_h = np.sqrt(1.0 / max(1, hidden_dim))
+        wh_orth = np.hstack([_orthogonal_block(hidden_dim, rng) for _ in range(4)])
         self.params: dict[str, np.ndarray] = {
             "Wx": rng.normal(0.0, scale_x, (input_dim, 4 * hidden_dim)),
-            "Wh": rng.normal(0.0, scale_h, (hidden_dim, 4 * hidden_dim)),
+            "Wh": wh_orth,
             "b": np.zeros((1, 4 * hidden_dim), dtype=float),
         }
         # Initialize forget-gate bias to +1.0 for stable longer-sequence memory
@@ -119,7 +127,7 @@ class _LSTMCell:
 
 @dataclass(frozen=True)
 class LSTMReconstructionResult:
-    """Per-timestep reconstruction error decomposition and attention weights."""
+    """Per-timestep reconstruction error decomposition, Mahalanobis score, and attention."""
 
     recon_mse: np.ndarray
     temp_err: np.ndarray
@@ -127,26 +135,28 @@ class LSTMReconstructionResult:
     rhum_err: np.ndarray
     anomaly_prob: np.ndarray
     attention_weights: np.ndarray | None = None
+    mahalanobis_score: np.ndarray | None = None
 
 
 class LSTMAutoencoder:
-    """Attention-enhanced Seq2Seq LSTM Autoencoder with Early Stopping, LR Decay, and Val Monitoring."""
+    """Reverse-target Attention Seq2Seq LSTM Autoencoder with Mahalanobis Error Scoring."""
 
     def __init__(
         self,
         seq_len: int = 24,
-        hidden_dim: int = 16,
-        latent_dim: int = 8,
-        epochs: int = 30,
+        hidden_dim: int = 24,
+        latent_dim: int = 12,
+        epochs: int = 50,
         batch_size: int = 64,
-        learning_rate: float = 0.011,
+        learning_rate: float = 0.004,
         validation_split: float = 0.15,
-        early_stopping_patience: int = 4,
+        early_stopping_patience: int = 6,
         min_delta: float = 1e-4,
-        lr_patience: int = 2,
+        lr_patience: int = 3,
         lr_decay_factor: float = 0.5,
         min_lr: float = 1e-4,
         use_attention: bool = True,
+        reverse_decode: bool = True,
         random_state: int = 42,
     ) -> None:
         self.seq_len = max(2, seq_len)
@@ -162,6 +172,7 @@ class LSTMAutoencoder:
         self.lr_decay_factor = lr_decay_factor
         self.min_lr = min_lr
         self.use_attention = use_attention
+        self.reverse_decode = reverse_decode
         self.random_state = random_state
 
         self.scaler = StandardScaler()
@@ -173,6 +184,10 @@ class LSTMAutoencoder:
         self.stopped_early: bool = False
         self._err_low: float = 0.01
         self._err_high: float = 0.50
+        self._maha_mean: np.ndarray = np.zeros(3, dtype=float)
+        self._maha_cov_inv: np.ndarray = np.eye(3, dtype=float)
+        self._maha_low: float = 0.5
+        self._maha_high: float = 4.0
         self.is_fitted: bool = False
 
         rng = np.random.default_rng(random_state)
@@ -188,17 +203,11 @@ class LSTMAutoencoder:
         }
 
     def _prepare_matrix(self, df: pd.DataFrame) -> np.ndarray:
-        """Build clean [temp, pres, rhum, hour_sin, hour_cos] array."""
+        """Build clean [temp, pres, rhum, hour_sin, hour_cos] array via shared sanitizer."""
         work = df.copy()
         time_col = parse_utc_timestamps(work["time"])
         hour = time_col.dt.hour + time_col.dt.minute / 60.0
-
-        num = work[list(CORE_PARAMETERS)].apply(pd.to_numeric, errors="coerce")
-        for col in CORE_PARAMETERS:
-            num.loc[(num[col] <= -99.0) | (num[col] >= 9990.0), col] = np.nan
-        num = num.ffill(limit=2).bfill(limit=2)
-        for col, fallback in (("temp", 15.0), ("pres", 1013.25), ("rhum", 70.0)):
-            num[col] = num[col].fillna(fallback)
+        _, num, _, _ = sanitize_sensor_frame(work)
 
         mat = np.column_stack(
             [
@@ -254,7 +263,9 @@ class LSTMAutoencoder:
         z = np.tanh(z_pre)
         z_seq = np.repeat(z[:, np.newaxis, :], self.seq_len, axis=1)
         hs_dec, dec_caches = self.decoder.forward(z_seq)
-        recon = hs_dec @ self.proj_params["Wout"] + self.proj_params["bout"]
+        recon_raw = hs_dec @ self.proj_params["Wout"] + self.proj_params["bout"]
+        # Reverse-order target decoding puts the newest step t right at decoder step 0 (Malhotra 2016)
+        recon = recon_raw[:, ::-1, :] if self.reverse_decode else recon_raw
         return recon, (hs_enc, enc_caches, attn_weights, attn_key, z, z_seq, hs_dec, dec_caches)
 
     def _backward_batch(
@@ -278,9 +289,10 @@ class LSTMAutoencoder:
         diff = recon - xb
         loss = float(np.mean(diff * diff))
         d_recon = (2.0 / (bsz * seq_len * in_dim)) * diff
+        d_recon_dec = d_recon[:, ::-1, :] if self.reverse_decode else d_recon
 
         hs_flat = hs_dec.reshape(-1, self.hidden_dim)
-        d_recon_flat = d_recon.reshape(-1, in_dim)
+        d_recon_flat = d_recon_dec.reshape(-1, in_dim)
         d_wout = hs_flat.T @ d_recon_flat
         d_bout = np.sum(d_recon_flat, axis=0, keepdims=True)
         d_hs_dec = (d_recon_flat @ self.proj_params["Wout"].T).reshape(bsz, seq_len, self.hidden_dim)
@@ -356,20 +368,22 @@ class LSTMAutoencoder:
         return float(np.mean(losses)) if losses else 0.0
 
     def fit(self, clean_df: pd.DataFrame) -> LSTMAutoencoder:
-        """Train LSTM Autoencoder with chronological validation, LR scheduling, and early stopping."""
+        """Train LSTM Autoencoder with cross-boundary validation, Adam EMA, and Mahalanobis fit."""
         raw_mat = self._prepare_matrix(clean_df)
         n_total = len(raw_mat)
         if n_total == 0:
             raise ValueError("Cannot fit LSTMAutoencoder on empty dataset.")
 
-        # Chronological split: fit scaler ONLY on training prefix to prevent temporal leakage
+        # Chronological split: fit scaler ONLY on training prefix; prepend tail for validation windows
         val_n = int(n_total * self.validation_split) if self.validation_split > 0 else 0
         if val_n >= 16 and (n_total - val_n) >= 32:
             split_idx = n_total - val_n
             scaled_train = self.scaler.fit_transform(raw_mat[:split_idx])
             scaled_val = self.scaler.transform(raw_mat[split_idx:])
             train_windows = self._build_windows(scaled_train)
-            val_windows = self._build_windows(scaled_val)
+            ctx_prefix = scaled_train[-(self.seq_len - 1) :]
+            combined_val = np.vstack([ctx_prefix, scaled_val])
+            val_windows = self._build_windows(combined_val)[len(ctx_prefix) :]
         else:
             scaled_all = self.scaler.fit_transform(raw_mat)
             train_windows = self._build_windows(scaled_all)
@@ -385,11 +399,13 @@ class LSTMAutoencoder:
         ]
         m_state: dict[str, np.ndarray] = {}
         v_state: dict[str, np.ndarray] = {}
+        ema_state: dict[str, np.ndarray] = {}
         for gname, pdict in param_groups:
             for pname, pval in pdict.items():
                 key = f"{gname}.{pname}"
                 m_state[key] = np.zeros_like(pval)
                 v_state[key] = np.zeros_like(pval)
+                ema_state[key] = pval.copy()
 
         step = 0
         self.loss_history = []
@@ -403,7 +419,8 @@ class LSTMAutoencoder:
         best_weights = self._snapshot_weights()
         no_improve_es = 0
         no_improve_lr = 0
-        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        beta1, beta2, beta_ema, eps = 0.9, 0.999, 0.985, 1e-8
+        b1_pow, b2_pow = 1.0, 1.0
 
         for epoch in range(1, self.epochs + 1):
             perm = rng.permutation(n_train)
@@ -420,6 +437,11 @@ class LSTMAutoencoder:
                 )
                 clip_coef = min(1.0, 5.0 / max(1e-6, total_norm))
                 step += 1
+                b1_pow *= beta1
+                b2_pow *= beta2
+                # Kingma & Ba (2014) Sec. 2 efficient bias-corrected scalar step
+                alpha_t = current_lr * np.sqrt(1.0 - b2_pow) / (1.0 - b1_pow)
+                eps_hat = eps * np.sqrt(1.0 - b2_pow)
 
                 for gname, pdict, gdict in all_grads:
                     for pname, grad in gdict.items():
@@ -427,9 +449,8 @@ class LSTMAutoencoder:
                         g_clipped = grad * clip_coef
                         m_state[key] = beta1 * m_state[key] + (1.0 - beta1) * g_clipped
                         v_state[key] = beta2 * v_state[key] + (1.0 - beta2) * (g_clipped * g_clipped)
-                        m_hat = m_state[key] / (1.0 - beta1**step)
-                        v_hat = v_state[key] / (1.0 - beta2**step)
-                        pdict[pname] -= current_lr * m_hat / (np.sqrt(v_hat) + eps)
+                        pdict[pname] -= alpha_t * m_state[key] / (np.sqrt(v_state[key]) + eps_hat)
+                        ema_state[key] = beta_ema * ema_state[key] + (1.0 - beta_ema) * pdict[pname]
 
             train_loss = round(float(np.mean(epoch_losses)), 5)
             val_loss = round(self._eval_mse(val_windows), 5)
@@ -453,14 +474,54 @@ class LSTMAutoencoder:
                     self.stopped_early = True
                     break
 
-        # Restore best validation checkpoint weights
-        self._restore_weights(best_weights)
+        # Compare EMA iterate against best validation snapshot; keep whichever has lower val_loss
+        if step > 0 and len(self.val_loss_history) > 1:
+            ema_snap: dict[str, dict[str, np.ndarray]] = {"enc": {}, "dec": {}, "proj": {}}
+            for gname, pdict in param_groups:
+                for pname in pdict:
+                    ema_snap[gname][pname] = ema_state[f"{gname}.{pname}"].copy()
+            self._restore_weights(ema_snap)
+            ema_val_loss = round(self._eval_mse(val_windows), 5)
+            if ema_val_loss <= self.best_val_loss:
+                best_weights = ema_snap
+                self.best_val_loss = ema_val_loss
 
+        self._restore_weights(best_weights)
         self.is_fitted = True
-        train_res = self.score(clean_df)
-        self._err_low = float(np.quantile(train_res.recon_mse, 0.50))
-        self._err_high = float(np.quantile(train_res.recon_mse, 0.995))
+
+        # Calibrate MSE quantiles & Malhotra (2016) Multivariate Mahalanobis covariance on held-out val
+        val_recons: list[np.ndarray] = []
+        for start in range(0, len(val_windows), 512):
+            recon_b, _ = self._forward_batch(val_windows[start : start + 512])
+            val_recons.append(recon_b)
+        val_recon_all = np.vstack(val_recons)
+        abs_vec = self._sensor_abs_errors(val_recon_all, val_windows)
+        self._maha_mean = np.mean(abs_vec, axis=0)
+        cov = np.cov(abs_vec, rowvar=False) if len(abs_vec) > 3 else np.eye(3, dtype=float) * 0.05
+        cov = np.atleast_2d(cov) + 1e-4 * np.eye(3, dtype=float)
+        self._maha_cov_inv = np.asarray(np.linalg.inv(cov), dtype=float)
+
+        val_res = self._compute_error_metrics(val_recon_all, val_windows, attn_all=None)
+        self._err_low = float(np.quantile(val_res.recon_mse, 0.50))
+        val_mse_tau = float(np.mean(val_res.recon_mse) + 3.0 * np.std(val_res.recon_mse))
+        self._err_high = max(float(np.quantile(val_res.recon_mse, 0.99)), val_mse_tau, self._err_low + 0.02)
+
+        maha_vals = (
+            val_res.mahalanobis_score
+            if val_res.mahalanobis_score is not None
+            else np.zeros_like(val_res.recon_mse)
+        )
+        self._maha_low = float(np.quantile(maha_vals, 0.50))
+        maha_tau = float(np.mean(maha_vals) + 3.0 * np.std(maha_vals))
+        self._maha_high = max(float(np.quantile(maha_vals, 0.99)), maha_tau, self._maha_low + 0.5)
         return self
+
+    @staticmethod
+    def _sensor_abs_errors(recon_all: np.ndarray, windows: np.ndarray) -> np.ndarray:
+        """Compute time-weighted L1 error vector over [temp, pres, rhum]."""
+        last_abs = np.abs(recon_all[:, -1, :3] - windows[:, -1, :3])
+        win_abs = np.mean(np.abs(recon_all[:, :, :3] - windows[:, :, :3]), axis=1)
+        return np.asarray(0.75 * last_abs + 0.25 * win_abs, dtype=float)
 
     def _compute_error_metrics(
         self,
@@ -468,7 +529,7 @@ class LSTMAutoencoder:
         windows: np.ndarray,
         attn_all: np.ndarray | None,
     ) -> LSTMReconstructionResult:
-        """Compute reconstruction MSE, per-sensor error, and normalized probability."""
+        """Compute per-sensor MSE, Multivariate Mahalanobis distance, and anomaly probability."""
         last_sq = (recon_all[:, -1, :3] - windows[:, -1, :3]) ** 2
         win_sq = np.mean((recon_all[:, :, :3] - windows[:, :, :3]) ** 2, axis=1)
         combined_sq = 0.75 * last_sq + 0.25 * win_sq
@@ -478,8 +539,17 @@ class LSTMAutoencoder:
         rhum_err = combined_sq[:, 2]
         recon_mse = np.mean(combined_sq, axis=1)
 
-        denom = max(1e-5, self._err_high - self._err_low)
-        prob = np.clip((recon_mse - self._err_low) / denom, 0.0, 1.0)
+        abs_vec = self._sensor_abs_errors(recon_all, windows)
+        centered = abs_vec - self._maha_mean
+        maha_sq = np.sum((centered @ self._maha_cov_inv) * centered, axis=1)
+        maha_dist = np.sqrt(np.maximum(0.0, maha_sq))
+
+        mse_denom = max(1e-5, self._err_high - self._err_low)
+        mse_prob = np.clip((recon_mse - self._err_low) / mse_denom, 0.0, 1.0)
+
+        maha_denom = max(1e-4, self._maha_high - self._maha_low)
+        maha_prob = np.clip((maha_dist - self._maha_low) / maha_denom, 0.0, 1.0)
+        prob = 0.55 * mse_prob + 0.45 * maha_prob
 
         return LSTMReconstructionResult(
             recon_mse=np.asarray(recon_mse, dtype=float),
@@ -488,6 +558,7 @@ class LSTMAutoencoder:
             rhum_err=np.asarray(rhum_err, dtype=float),
             anomaly_prob=np.asarray(prob, dtype=float),
             attention_weights=attn_all,
+            mahalanobis_score=np.asarray(maha_dist, dtype=float),
         )
 
     def score(self, df: pd.DataFrame) -> LSTMReconstructionResult:

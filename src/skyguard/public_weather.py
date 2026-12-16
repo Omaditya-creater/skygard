@@ -322,6 +322,7 @@ def fetch_live_weather_network(
     target_payload: dict[str, Any] = {
         "station_id": target["station_id"],
         "timestamp": datetime.now(UTC).isoformat(),
+        "upstream_timestamp": str(target.get("timestamp", "")),
         "temperature_c": round(float(target["temperature_c"]), 2),
         "pressure_hpa": round(float(target["pressure_hpa"]), 2),
         "relative_humidity_pct": round(float(target["relative_humidity_pct"]), 2),
