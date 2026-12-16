@@ -830,7 +830,19 @@ def test_seeded_csv_alerts_single_quoted_affected_parameters_and_no_store_html(t
     assert c_root == 200
     assert h_root.get("Cache-Control") == "no-store"
     root_html = b_root.decode("utf-8")
-    for token in ("liveStreamChart", "liveEventsBody", "fltScope", "pushLiveStreamEvent", "renderLiveStreamPanel"):
+    for token in (
+        "liveStreamChart",
+        "liveEventsBody",
+        "fltScope",
+        "pushLiveStreamEvent",
+        "renderLiveStreamPanel",
+        "cleanSensorValue",
+        "clearPlotlyPlaceholder",
+        "_skyguardRightAxisHooked",
+        "plotly_restyle",
+        "yaxis3.anchor",
+        "yanchor: 'bottom'",
+    ):
         assert token in root_html
 
     # Before live fault, live_only=1 excludes 2025 benchmark archive rows

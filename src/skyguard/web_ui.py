@@ -536,10 +536,10 @@ OPERATOR_UI_HTML = """<!DOCTYPE html>
   }
 
   /* Charts & Ranked Bars */
-  #chartDiv, #phase3dDiv { width: 100%; height: 400px; }
-  #uploadChartDiv { width: 100%; height: 360px; }
-  #liveStreamChart { width: 100%; height: 220px; }
-  .live-log { max-height: 220px; }
+  #chartDiv, #phase3dDiv { width: 100%; height: 420px; }
+  #uploadChartDiv { width: 100%; height: 370px; }
+  #liveStreamChart { width: 100%; height: 280px; }
+  .live-log { max-height: 280px; }
   .cause-list { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
   .cause-item { display: flex; flex-direction: column; gap: 4px; }
   .cause-head {
@@ -1614,15 +1614,18 @@ function renderLiveStreamPanel() {
   }).join('');
 
   const xs = liveStreamHistory.map(r => r.timestamp);
-  const temps = liveStreamHistory.map(r => r.temp);
-  const impTemps = liveStreamHistory.map(r => r.imp_temp ?? r.temp);
+  const temps = liveStreamHistory.map(r => cleanSensorValue(r.temp, 'temp'));
+  const impTemps = liveStreamHistory.map(r => cleanSensorValue(r.imp_temp ?? r.temp, 'temp'));
   const isAnom = liveStreamHistory.map(r => Boolean(r.is_anomaly));
   const labels = liveStreamHistory.map(r => `${r.station_id} (${r.root_cause || 'NORMAL'})`);
 
   if (!window.Plotly) {
-    drawFallbackUploadChart(chartEl, xs, temps, impTemps, isAnom, 'Live Temp (°C)', 220);
+    drawFallbackUploadChart(chartEl, xs, temps, impTemps, isAnom, 'Live Temp (°C)', 280);
     return;
   }
+
+  // Clear static HTML placeholder (.result-box) before mounting Plotly so it never collides with legend text
+  clearPlotlyPlaceholder(chartEl);
 
   // Group Temperature lines per station so round-robin polling across clusters doesn't draw cross-station jumps
   const palette = ['#38bdf8', '#a78bfa', '#f59e0b', '#34d399', '#f472b6'];
@@ -1632,8 +1635,13 @@ function renderLiveStreamPanel() {
     const col = palette[idx % palette.length];
     return {
       x: sub.map(r => r.timestamp),
-      y: sub.map(r => r.temp),
-      text: sub.map(r => `${r.station_id} · RH ${fmtVal(r.rhum)}% · ${r.root_cause || 'NORMAL'}`),
+      y: sub.map(r => cleanSensorValue(r.temp, 'temp')),
+      text: sub.map(r => {
+        const isValidT = cleanSensorValue(r.temp, 'temp') !== null;
+        const tempDesc = isValidT ? `${fmtVal(r.temp)}°C` : `${fmtVal(r.temp)}°C (sentinel)`;
+        return `${r.station_id} · T ${tempDesc} · RH ${fmtVal(r.rhum)}% · ${r.root_cause || 'NORMAL'}`;
+      }),
+      connectgaps: false,
       name: `${sid} (°C)`,
       type: 'scatter',
       mode: 'lines+markers',
@@ -1644,7 +1652,7 @@ function renderLiveStreamPanel() {
 
   traces.push({
     x: xs,
-    y: liveStreamHistory.map(r => r.rhum),
+    y: liveStreamHistory.map(r => cleanSensorValue(r.rhum, 'rhum')),
     name: 'Humidity (%)',
     yaxis: 'y2',
     type: 'scatter',
@@ -1656,7 +1664,13 @@ function renderLiveStreamPanel() {
   traces.push({
     x: anomIdx.map(i => xs[i]),
     y: anomIdx.map(i => temps[i] ?? impTemps[i]),
-    text: anomIdx.map(i => labels[i]),
+    text: anomIdx.map(i => {
+      const r = liveStreamHistory[i];
+      const sentinelNote = cleanSensorValue(r.temp, 'temp') === null
+        ? ` [Raw sentinel ${fmtVal(r.temp)}°C -> Imputed ${fmtVal(impTemps[i])}°C]`
+        : ` [${fmtVal(r.temp)}°C]`;
+      return `${labels[i]}${sentinelNote}`;
+    }),
     name: 'Fault Detected',
     type: 'scatter',
     mode: 'markers',
@@ -1667,11 +1681,19 @@ function renderLiveStreamPanel() {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: '#07080d',
     font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
-    margin: { t: 24, l: 48, r: 44, b: 30 },
-    legend: { orientation: 'h', y: 1.18, font: { color: '#eef0f5' } },
-    xaxis: { gridcolor: 'rgba(238,240,245,0.06)', zeroline: false },
-    yaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.06)', zeroline: false },
-    yaxis2: { title: 'RH (%)', overlaying: 'y', side: 'right', showgrid: false, range: [0, 105] }
+    margin: { t: 62, l: 54, r: 54, b: 44 },
+    legend: {
+      orientation: 'h',
+      x: 0,
+      xanchor: 'left',
+      y: 1.04,
+      yanchor: 'bottom',
+      bgcolor: 'rgba(7,8,13,0.75)',
+      font: { color: '#eef0f5', size: 10 }
+    },
+    xaxis: { gridcolor: 'rgba(238,240,245,0.06)', zeroline: false, automargin: true },
+    yaxis: { title: { text: 'Temp (°C)', standoff: 8 }, gridcolor: 'rgba(238,240,245,0.06)', zeroline: false, automargin: true },
+    yaxis2: { title: { text: 'RH (%)', standoff: 8 }, overlaying: 'y', side: 'right', showgrid: false, range: [0, 105], automargin: true }
   }, { responsive: true });
 }
 
@@ -1784,6 +1806,20 @@ async function pollPublicWeather(injectFault = false, advanceStation = false) {
 
 // ---------- Uploaded CSV Visualization Studio ----------
 const uploadVizState = { data: null };
+
+function cleanSensorValue(v, kind) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  if (kind === 'temp') return (n <= -80 || n >= 85) ? null : n;
+  if (kind === 'pres') return (n <= 500 || n >= 1150) ? null : n;
+  if (kind === 'rhum') return (n < 0 || n > 105) ? null : n;
+  return (n <= -90 || n >= 900) ? null : n;
+}
+
+function clearPlotlyPlaceholder(el) {
+  if (el && !el.querySelector('.plot-container')) el.innerHTML = '';
+}
 
 function zNorm(arr) {
   const nums = arr.filter(v => v !== null && v !== undefined && Number.isFinite(v));
@@ -1914,9 +1950,24 @@ function renderUploadedStationChart() {
 
   const chartEl = document.getElementById('uploadChartDiv');
   const metaMap = {
-    temp: { obs: s.temp, imp: s.imputed_temp, label: 'Temperature (°C)', impLabel: 'Self-healed Temp (°C)' },
-    pres: { obs: s.pres, imp: s.imputed_pres, label: 'Pressure (hPa)', impLabel: 'Self-healed Pressure (hPa)' },
-    rhum: { obs: s.rhum, imp: s.imputed_rhum, label: 'Relative Humidity (%)', impLabel: 'Self-healed Humidity (%)' }
+    temp: {
+      obs: (s.temp || []).map(v => cleanSensorValue(v, 'temp')),
+      imp: (s.imputed_temp || []).map(v => cleanSensorValue(v, 'temp')),
+      label: 'Temperature (°C)',
+      impLabel: 'Self-healed Temp (°C)'
+    },
+    pres: {
+      obs: (s.pres || []).map(v => cleanSensorValue(v, 'pres')),
+      imp: (s.imputed_pres || []).map(v => cleanSensorValue(v, 'pres')),
+      label: 'Pressure (hPa)',
+      impLabel: 'Self-healed Pressure (hPa)'
+    },
+    rhum: {
+      obs: (s.rhum || []).map(v => cleanSensorValue(v, 'rhum')),
+      imp: (s.imputed_rhum || []).map(v => cleanSensorValue(v, 'rhum')),
+      label: 'Relative Humidity (%)',
+      impLabel: 'Self-healed Humidity (%)'
+    }
   };
 
   if (!window.Plotly) {
@@ -1925,13 +1976,15 @@ function renderUploadedStationChart() {
     return;
   }
 
+  clearPlotlyPlaceholder(chartEl);
+
   let traces = [];
   let yTitle = '';
   if (param === 'all') {
     yTitle = 'Z-score (normalized)';
-    const zT = zNorm(s.temp || []);
-    const zP = zNorm(s.pres || []);
-    const zR = zNorm(s.rhum || []);
+    const zT = zNorm(metaMap.temp.obs);
+    const zP = zNorm(metaMap.pres.obs);
+    const zR = zNorm(metaMap.rhum.obs);
     traces = [
       { x: ts, y: zT, name: 'Temp (z)', type: 'scatter', mode: 'lines', line: { color: '#38bdf8', width: 1.8 } },
       { x: ts, y: zP, name: 'Pressure (z)', type: 'scatter', mode: 'lines', line: { color: '#a3a9b8', width: 1.4 } },
@@ -1984,10 +2037,10 @@ function renderUploadedStationChart() {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: '#07080d',
     font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
-    margin: { t: 28, l: 56, r: 16, b: 36 },
-    legend: { orientation: 'h', y: 1.12, font: { color: '#eef0f5' } },
-    xaxis: { gridcolor: 'rgba(238,240,245,0.06)', zeroline: false },
-    yaxis: { title: yTitle, gridcolor: 'rgba(238,240,245,0.06)', zeroline: false }
+    margin: { t: 54, l: 56, r: 24, b: 44 },
+    legend: { orientation: 'h', x: 0, xanchor: 'left', y: 1.03, yanchor: 'bottom', font: { color: '#eef0f5' } },
+    xaxis: { gridcolor: 'rgba(238,240,245,0.06)', zeroline: false, automargin: true },
+    yaxis: { title: { text: yTitle, standoff: 8 }, gridcolor: 'rgba(238,240,245,0.06)', zeroline: false, automargin: true }
   }, { responsive: true });
 }
 
@@ -2225,54 +2278,104 @@ function renderHealthCharts(rows) {
     return;
   }
   const ts = rows.map(r => r.timestamp);
+  const cleanTemps = rows.map(r => cleanSensorValue(r.temperature_c, 'temp'));
+  const cleanImpTemps = rows.map(r => cleanSensorValue(r.imputed_temperature_c, 'temp'));
+  const cleanPres = rows.map(r => cleanSensorValue(r.pressure_hpa, 'pres'));
+  const cleanRhum = rows.map(r => cleanSensorValue(r.relative_humidity_pct, 'rhum'));
+
   if (!window.Plotly) {
     drawFallbackUploadChart(
       chartDiv,
       ts,
-      rows.map(r => r.temperature_c),
-      rows.map(r => r.imputed_temperature_c),
+      cleanTemps,
+      cleanImpTemps,
       rows.map(r => Boolean(r.is_anomaly)),
       'Temperature (°C)'
     );
     if (p3dDiv) p3dDiv.innerHTML = '<div class="result-box">3D Plotly library unavailable offline; 2D time-series telemetry rendered above.</div>';
     return;
   }
-  const normRows = rows.filter(r => !r.is_anomaly && r.temperature_c !== null && r.pressure_hpa !== null && r.relative_humidity_pct !== null);
+
+  clearPlotlyPlaceholder(chartDiv);
+  clearPlotlyPlaceholder(p3dDiv);
+
+  const normRows = rows.filter(r =>
+    !r.is_anomaly &&
+    cleanSensorValue(r.temperature_c, 'temp') !== null &&
+    cleanSensorValue(r.pressure_hpa, 'pres') !== null &&
+    cleanSensorValue(r.relative_humidity_pct, 'rhum') !== null
+  );
   const anomRows = rows.filter(r => r.is_anomaly);
   const traceMode = rows.length <= 48 ? 'lines+markers' : 'lines';
 
+  // Keep right-hand axes hidden until Pressure / Humidity traces are toggled active in legend,
+  // and separate yaxis2 / yaxis3 cleanly when both are enabled at once.
+  const prevData = chartDiv.data || [];
+  const presVisible = prevData[3]?.visible ?? 'legendonly';
+  const rhumVisible = prevData[4]?.visible ?? 'legendonly';
+  const isShown = (vis) => vis !== 'legendonly' && vis !== false;
+  const showP = isShown(presVisible);
+  const showR = isShown(rhumVisible);
+  const showBothRight = showP && showR;
+
   Plotly.react('chartDiv', [
-    { x: ts, y: rows.map(r => r.temperature_c), name: 'Temp (°C)', type: 'scatter', mode: traceMode, line: { color: '#38bdf8', width: 1.8 }, marker: { size: 5 } },
-    { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c), name: 'Flagged', type: 'scatter', mode: 'markers', marker: { color: '#e5484d', size: 8, symbol: 'diamond' } },
-    { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => r.imputed_temperature_c), name: 'Corrected', type: 'scatter', mode: 'markers', marker: { color: '#4cc38a', size: 7 } },
-    { x: ts, y: rows.map(r => r.pressure_hpa), name: 'Pressure (hPa)', yaxis: 'y2', type: 'scatter', mode: traceMode, line: { color: '#a3a9b8', width: 1.2 }, marker: { size: 4 }, visible: 'legendonly' },
-    { x: ts, y: rows.map(r => r.relative_humidity_pct), name: 'Humidity (%)', yaxis: 'y3', type: 'scatter', mode: traceMode, line: { color: '#2dd4bf', width: 1.2 }, marker: { size: 4 }, visible: 'legendonly' }
+    { x: ts, y: cleanTemps, connectgaps: false, name: 'Temp (°C)', type: 'scatter', mode: traceMode, line: { color: '#38bdf8', width: 1.8 }, marker: { size: 5 } },
+    {
+      x: anomRows.map(r => r.timestamp),
+      y: anomRows.map(r => cleanSensorValue(r.temperature_c, 'temp') ?? cleanSensorValue(r.imputed_temperature_c, 'temp')),
+      text: anomRows.map(r => `${r.probable_category || 'Anomaly'} · Raw ${fmtVal(r.temperature_c)}°C -> Est ${fmtVal(r.imputed_temperature_c)}°C`),
+      name: 'Flagged',
+      type: 'scatter',
+      mode: 'markers',
+      marker: { color: '#e5484d', size: 8, symbol: 'diamond' }
+    },
+    { x: anomRows.map(r => r.timestamp), y: anomRows.map(r => cleanSensorValue(r.imputed_temperature_c, 'temp')), name: 'Corrected', type: 'scatter', mode: 'markers', marker: { color: '#4cc38a', size: 7 } },
+    { x: ts, y: cleanPres, connectgaps: false, name: 'Pressure (hPa)', yaxis: 'y2', type: 'scatter', mode: traceMode, line: { color: '#a3a9b8', width: 1.2 }, marker: { size: 4 }, visible: presVisible },
+    { x: ts, y: cleanRhum, connectgaps: false, name: 'Humidity (%)', yaxis: 'y3', type: 'scatter', mode: traceMode, line: { color: '#2dd4bf', width: 1.2 }, marker: { size: 4 }, visible: rhumVisible }
   ], {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: '#07080d',
     font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
-    margin: { t: 24, l: 50, r: 20, b: 36 },
-    legend: { orientation: 'h', y: 1.12, font: { color: '#eef0f5' } },
-    xaxis: { gridcolor: 'rgba(238,240,245,0.06)' },
-    yaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.06)' },
-    yaxis2: { title: 'Pressure (hPa)', overlaying: 'y', side: 'right', showgrid: false },
-    yaxis3: { title: 'Humidity (%)', overlaying: 'y', side: 'right', showgrid: false }
+    margin: { t: 54, l: 54, r: showBothRight ? 74 : ((showP || showR) ? 62 : 24), b: 48 },
+    legend: { orientation: 'h', x: 0, xanchor: 'left', y: 1.03, yanchor: 'bottom', font: { color: '#eef0f5', size: 11 } },
+    xaxis: { domain: showBothRight ? [0.0, 0.85] : [0.0, 1.0], gridcolor: 'rgba(238,240,245,0.06)', automargin: true },
+    yaxis: { title: { text: 'Temp (°C)', standoff: 8 }, gridcolor: 'rgba(238,240,245,0.06)', automargin: true },
+    yaxis2: { title: { text: 'Pressure (hPa)', standoff: 8 }, overlaying: 'y', side: 'right', showgrid: false, visible: showP, titlefont: { color: '#a3a9b8' }, tickfont: { color: '#a3a9b8' }, automargin: true },
+    yaxis3: { title: { text: 'Humidity (%)', standoff: 8 }, overlaying: 'y', side: 'right', showgrid: false, visible: showR, anchor: showBothRight ? 'free' : 'x', position: showBothRight ? 0.98 : 1.0, range: [0, 105], titlefont: { color: '#2dd4bf' }, tickfont: { color: '#2dd4bf' }, automargin: true }
   }, { responsive: true });
+
+  if (!chartDiv._skyguardRightAxisHooked && typeof chartDiv.on === 'function') {
+    chartDiv._skyguardRightAxisHooked = true;
+    chartDiv.on('plotly_restyle', () => {
+      const d = chartDiv.data || [];
+      const pOn = isShown(d[3]?.visible);
+      const rOn = isShown(d[4]?.visible);
+      const both = pOn && rOn;
+      Plotly.relayout(chartDiv, {
+        'xaxis.domain': both ? [0.0, 0.85] : [0.0, 1.0],
+        'margin.r': both ? 74 : ((pOn || rOn) ? 62 : 24),
+        'yaxis2.visible': pOn,
+        'yaxis3.visible': rOn,
+        'yaxis3.anchor': both ? 'free' : 'x',
+        'yaxis3.position': both ? 0.98 : 1.0
+      });
+    });
+  }
 
   Plotly.react('phase3dDiv', [
     {
-      x: normRows.map(r => r.temperature_c),
-      y: normRows.map(r => r.pressure_hpa),
-      z: normRows.map(r => r.relative_humidity_pct),
+      x: normRows.map(r => cleanSensorValue(r.temperature_c, 'temp')),
+      y: normRows.map(r => cleanSensorValue(r.pressure_hpa, 'pres')),
+      z: normRows.map(r => cleanSensorValue(r.relative_humidity_pct, 'rhum')),
       mode: 'markers',
       type: 'scatter3d',
       name: 'Normal observations',
       marker: { size: 3.0, color: '#38bdf8', opacity: 0.55 }
     },
     {
-      x: anomRows.map(r => r.temperature_c ?? r.imputed_temperature_c),
-      y: anomRows.map(r => r.pressure_hpa ?? r.imputed_pressure_hpa),
-      z: anomRows.map(r => r.relative_humidity_pct ?? r.imputed_relative_humidity_pct),
+      x: anomRows.map(r => cleanSensorValue(r.temperature_c, 'temp') ?? cleanSensorValue(r.imputed_temperature_c, 'temp')),
+      y: anomRows.map(r => cleanSensorValue(r.pressure_hpa, 'pres') ?? cleanSensorValue(r.imputed_pressure_hpa, 'pres')),
+      z: anomRows.map(r => cleanSensorValue(r.relative_humidity_pct, 'rhum') ?? cleanSensorValue(r.imputed_relative_humidity_pct, 'rhum')),
       text: anomRows.map(r => `${r.probable_category}: ${r.explanation}`),
       mode: 'markers',
       type: 'scatter3d',
@@ -2280,9 +2383,9 @@ function renderHealthCharts(rows) {
       marker: { size: 6.0, color: '#e5484d', symbol: 'diamond', opacity: 0.95 }
     },
     {
-      x: anomRows.map(r => r.imputed_temperature_c),
-      y: anomRows.map(r => r.imputed_pressure_hpa),
-      z: anomRows.map(r => r.imputed_relative_humidity_pct),
+      x: anomRows.map(r => cleanSensorValue(r.imputed_temperature_c, 'temp')),
+      y: anomRows.map(r => cleanSensorValue(r.imputed_pressure_hpa, 'pres')),
+      z: anomRows.map(r => cleanSensorValue(r.imputed_relative_humidity_pct, 'rhum')),
       mode: 'markers',
       type: 'scatter3d',
       name: 'Self-healed estimates',
@@ -2291,8 +2394,8 @@ function renderHealthCharts(rows) {
   ], {
     paper_bgcolor: 'rgba(0,0,0,0)',
     font: { color: '#a3a9b8', family: 'IBM Plex Mono, monospace', size: 11 },
-    margin: { t: 10, l: 0, r: 0, b: 10 },
-    legend: { orientation: 'h', y: 1.04, font: { color: '#eef0f5' } },
+    margin: { t: 44, l: 0, r: 0, b: 10 },
+    legend: { orientation: 'h', x: 0, xanchor: 'left', y: 1.02, yanchor: 'bottom', font: { color: '#eef0f5' } },
     scene: {
       xaxis: { title: 'Temp (°C)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' },
       yaxis: { title: 'Pressure (hPa)', gridcolor: 'rgba(238,240,245,0.10)', backgroundcolor: '#07080d' },
