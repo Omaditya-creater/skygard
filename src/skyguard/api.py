@@ -243,6 +243,14 @@ class SkyGuardService:
                 "pressure_hpa": res.imputed_pres,
                 "relative_humidity_pct": res.imputed_rhum,
             },
+            "conformal_p_value": res.conformal_p_value,
+            "imputed_uncertainty_ci95": {
+                "temperature_c": res.imputed_temp_ci95,
+                "pressure_hpa": res.imputed_pres_ci95,
+                "relative_humidity_pct": res.imputed_rhum_ci95,
+            },
+            "kf_glr_score": res.kf_glr_score,
+            "adaptive_sampling_mode": res.adaptive_sampling_mode,
             "model_version": res.model_version,
             "latency_ms": latency_ms,
             "disaster_assessment": {
@@ -436,6 +444,9 @@ class SkyGuardService:
             "parameter_scores": report.parameter_scores,
             "parameter_statuses": {k: v.value for k, v in report.parameter_statuses.items()},
             "drift_estimates": report.drift_estimates,
+            "estimated_rul_hours": report.estimated_rul_hours or {},
+            "min_rul_hours": report.min_rul_hours,
+            "adaptive_sampling_mode": report.adaptive_sampling_mode,
             "anomaly_rate_pct": report.anomaly_rate_pct,
             "maintenance_actions": list(report.maintenance_actions),
         }
@@ -581,6 +592,8 @@ def dispatch_request(
                 severity=qs.get("severity", [None])[0],
                 status=qs.get("status", [None])[0],
                 category=qs.get("category", [None])[0],
+                start_time=qs.get("start_time", [None])[0],
+                end_time=qs.get("end_time", [None])[0],
                 live_only=live_only,
             )
             extra_headers["Content-Disposition"] = 'attachment; filename="skyguard_alerts.csv"'
@@ -812,7 +825,17 @@ def build_default_service(project_root: Path) -> SkyGuardService:
             metrics=report_payload,
         )
 
-    # Warm up streaming engines from the latest 72 hours per stored station
+    # Warm up streaming engines from the latest 72 hours per stored station (with peer context for target)
+    pred_tail_nbr: pd.DataFrame | None = None
+    if pred_csv.exists():
+        try:
+            pdf = pd.read_csv(pred_csv).tail(72)
+            nbr_cols = [c for c in pdf.columns if c.startswith("nbr_")]
+            if nbr_cols:
+                pred_tail_nbr = pdf[["time", *nbr_cols]].copy()
+        except Exception:  # noqa: BLE001
+            pred_tail_nbr = None
+
     for st in repo.list_stations():
         sid = str(st["station_id"])
         recent = repo.query_observations(station_id=sid, limit=72)
@@ -826,6 +849,8 @@ def build_default_service(project_root: Path) -> SkyGuardService:
                     "relative_humidity_pct": "rhum",
                 }
             )
+            if pred_tail_nbr is not None and "nbr_temp_median" not in warm_df.columns:
+                warm_df = warm_df.merge(pred_tail_nbr, on="time", how="left")
             service._get_engine(sid).warm_up(warm_df)
 
     return service

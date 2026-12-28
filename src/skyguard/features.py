@@ -72,6 +72,77 @@ def _consecutive_equal_streak(series: pd.Series) -> pd.Series:
     return streak.where(valid, 0).astype(int)
 
 
+def _kalman_filter_glr(
+    series: pd.Series,
+    q_pos: float = 0.08,
+    q_vel: float = 0.04,
+    r_obs: float = 0.35,
+    glr_windows: tuple[int, ...] = (1, 2, 4, 8),
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """2D linear Kalman Filter with Joseph-form covariance update and two-sided GLR (Lu et al., IEEE ISSC 2026).
+
+    Returns signed normalized innovation ``r_k``, multi-window two-sided GLR ``G_k``,
+    and one-step predictive observation standard deviation ``sqrt(S_k)``.
+    """
+    vals = series.to_numpy(dtype=float)
+    n = len(vals)
+    r_out = np.zeros(n, dtype=float)
+    g_out = np.zeros(n, dtype=float)
+    s_out = np.ones(n, dtype=float) * np.sqrt(max(1e-3, r_obs))
+    if n == 0:
+        idx = series.index
+        return pd.Series(r_out, index=idx), pd.Series(g_out, index=idx), pd.Series(s_out, index=idx)
+
+    # State x = [value, velocity]; F = [[1, 1], [0, 0.85]], H = [1, 0]
+    x = np.array([float(vals[0]) if np.isfinite(vals[0]) else 0.0, 0.0], dtype=float)
+    p = np.diag([max(r_obs, 0.5), 0.25])
+    f_mat = np.array([[1.0, 1.0], [0.0, 0.85]], dtype=float)
+    q_mat = np.diag([q_pos, q_vel])
+    h_vec = np.array([[1.0, 0.0]], dtype=float)
+    eye2 = np.eye(2, dtype=float)
+
+    for i in range(n):
+        x_pred = f_mat @ x
+        p_pred = f_mat @ p @ f_mat.T + q_mat
+        s_pred = float((h_vec @ p_pred @ h_vec.T)[0, 0] + r_obs)
+        s_pred = max(1e-4, s_pred)
+        s_out[i] = float(np.sqrt(s_pred))
+
+        z = vals[i]
+        if np.isfinite(z):
+            nu = float(z - x_pred[0])
+            rk = float(np.clip(nu / np.sqrt(s_pred), -10.0, 10.0))
+            r_out[i] = rk
+            # Down-weight outlier gain (robust Joseph Kalman gating per Wang et al., IEEE TITS 2020)
+            if abs(rk) <= 4.5:
+                k_gain = (p_pred @ h_vec.T) / s_pred  # shape (2, 1)
+                x = x_pred + k_gain[:, 0] * nu
+                ikh = eye2 - k_gain @ h_vec
+                p = ikh @ p_pred @ ikh.T + (k_gain * r_obs) @ k_gain.T
+            else:
+                x = x_pred
+                p = p_pred
+        else:
+            x = x_pred
+            p = p_pred
+
+        best_glr = 0.0
+        for w in glr_windows:
+            if i + 1 < w:
+                continue
+            win_sum = float(np.sum(r_out[i - w + 1 : i + 1]))
+            g_w = (win_sum * win_sum) / (2.0 * w)
+            best_glr = max(best_glr, g_w)
+        g_out[i] = min(best_glr, 50.0)
+
+    idx = series.index
+    return (
+        pd.Series(r_out, index=idx, dtype=float),
+        pd.Series(g_out, index=idx, dtype=float),
+        pd.Series(s_out, index=idx, dtype=float),
+    )
+
+
 BASE_FEATURE_COLUMNS: tuple[str, ...] = (
     # Core parameters
     "temp",
@@ -133,6 +204,16 @@ BASE_FEATURE_COLUMNS: tuple[str, ...] = (
     "temp_var_ratio_6h",
     "pres_var_ratio_6h",
     "rhum_var_ratio_6h",
+    # IEEE state-space Kalman-GLR, causal 1D convolution & graph Laplacian smoothness features
+    "temp_kf_innov_z",
+    "pres_kf_innov_z",
+    "rhum_kf_innov_z",
+    "temp_glr_stat",
+    "pres_glr_stat",
+    "rhum_glr_stat",
+    "temp_conv_hp",
+    "pres_conv_hp",
+    "graph_laplacian_temp_z",
     # Deterministic physics/communication guardrail flags
     "missing_flag",
     "sentinel_flag",
@@ -204,6 +285,15 @@ FEATURE_DISPLAY_NAMES: dict[str, str] = {
     "temp_var_ratio_6h": "Temp Local-to-Neighbor Variance Ratio",
     "pres_var_ratio_6h": "Pressure Local-to-Neighbor Variance Ratio",
     "rhum_var_ratio_6h": "Humidity Local-to-Neighbor Variance Ratio",
+    "temp_kf_innov_z": "Temp Kalman Signed Innovation (Z)",
+    "pres_kf_innov_z": "Pressure Kalman Signed Innovation (Z)",
+    "rhum_kf_innov_z": "Humidity Kalman Signed Innovation (Z)",
+    "temp_glr_stat": "Temp Two-Sided GLR Statistic",
+    "pres_glr_stat": "Pressure Two-Sided GLR Statistic",
+    "rhum_glr_stat": "Humidity Two-Sided GLR Statistic",
+    "temp_conv_hp": "Temp Causal 1D-Conv High-Pass Residual",
+    "pres_conv_hp": "Pressure Causal 1D-Conv High-Pass Residual",
+    "graph_laplacian_temp_z": "Spatial Graph Laplacian Temp Residual (Z)",
     "missing_flag": "Missing/NaN Telemetry Flag",
     "sentinel_flag": "Datalogger Sentinel Code Flag",
     "bounds_flag": "WMO Physical Bounds Violation",
@@ -351,6 +441,34 @@ def extract_features(
         local_var = feats[f"{col}_std_6h"] ** 2
         peer_var = nbr_vol_6h**2 + var_eps[col]
         feats[f"{col}_var_ratio_6h"] = (local_var / peer_var).clip(lower=0.0, upper=10.0)
+
+    # State-space Joseph Kalman signed innovations & two-sided GLR (Lu et al., IEEE ISSC 2026)
+    kf_params = {
+        "temp": (0.12, 0.06, 0.45),
+        "pres": (0.08, 0.04, 0.35),
+        "rhum": (1.80, 0.80, 4.50),
+    }
+    for col, (qp, qv, ro) in kf_params.items():
+        r_kf, g_kf, _ = _kalman_filter_glr(safe_num[col], q_pos=qp, q_vel=qv, r_obs=ro)
+        feats[f"{col}_kf_innov_z"] = r_kf
+        feats[f"{col}_glr_stat"] = g_kf
+
+    # Causal 1D temporal high-pass convolution (Liu et al., IEEE IoT-J 2021)
+    feats["temp_conv_hp"] = (
+        safe_num["temp"] - 0.65 * safe_num["temp"].shift(1).fillna(safe_num["temp"]) - 0.35 * safe_num["temp"].shift(2).fillna(safe_num["temp"])
+    )
+    feats["pres_conv_hp"] = (
+        safe_num["pres"] - 0.65 * safe_num["pres"].shift(1).fillna(safe_num["pres"]) - 0.35 * safe_num["pres"].shift(2).fillna(safe_num["pres"])
+    )
+
+    # Spatial-temporal Graph Laplacian residual combining direct thermal & dew-point edges (Jin et al., IEEE TPAMI 2024)
+    if "nbr_temp_median" in work.columns:
+        nbr_t_std = work["nbr_temp_std"].fillna(1.0).clip(lower=0.6) if "nbr_temp_std" in work.columns else pd.Series(1.0, index=work.index)
+        feats["graph_laplacian_temp_z"] = (
+            0.70 * (feats["temp_spatial_diff"] / nbr_t_std) + 0.30 * (feats["dew_point_spatial_diff"] / nbr_t_std)
+        )
+    else:
+        feats["graph_laplacian_temp_z"] = 0.0
 
     feats["missing_flag"] = missing_mask.astype(float)
     feats["sentinel_flag"] = sentinel_mask.astype(float)

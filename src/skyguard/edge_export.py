@@ -64,6 +64,8 @@ class EdgeExportReport:
     estimated_latency_us: float = 0.0
     estimated_energy_uj: float = 0.0
     eval_split: str = "heldout_chronological"
+    adaptive_tx_savings_pct: float = 0.0
+    kf_glr_enabled: bool = True
 
 
 def _tree_to_cpp_lines(tree: _tree.Tree, feature_names: tuple[str, ...], class_names: tuple[str, ...]) -> list[str]:
@@ -232,29 +234,67 @@ inline SkyGuardEdgeResult skyguard_predict(const SkyGuardEdgeFeatures& f) {{
         sketch_path.parent.mkdir(parents=True, exist_ok=True)
         sketch_code = """// SkyGuard AI - ESP32 Low-Power Edge Anomaly Detector Sketch
 // Reads Temperature (C), Pressure (hPa), Relative Humidity (%) from BME280/simulated stream,
-// updates RTC ring buffer via circular write_idx (avoiding fault poisoning), computes 6h/24h
-// statistics & AEKR Magnus dew point, runs skyguard_predict(), and enters deep sleep.
+// runs on-device scalar Kalman Filter + two-sided GLR (Lu et al., IEEE ISSC 2026),
+// updates circular RTC ring buffer (write_idx) without poisoning, applies fault hysteresis
+// & conditional telemetry TX gating (Liu et al., IEEE IoT-J 2021), and selects adaptive deep sleep.
 
 #include <Arduino.h>
 #include <math.h>
 #include "skyguard_esp32_model.h"
 
 constexpr int WINDOW_SIZE = 24;
-constexpr uint64_t SLEEP_SECONDS = 3600ULL; // 1-hour synoptic cycle (adjust for real-time sub-minute polling)
+constexpr uint64_t SLEEP_NORMAL_SEC = 3600ULL; // 1-hour sparse cycle in normal state
+constexpr uint64_t SLEEP_ALERT_SEC = 300ULL;   // 5-minute sentinel burst sampling during alerts
+constexpr int HEARTBEAT_CYCLES = 6;          // Transmit health summary every 6 cycles if normal
 
 RTC_DATA_ATTR float temp_buf[WINDOW_SIZE] = {0};
 RTC_DATA_ATTR float pres_buf[WINDOW_SIZE] = {0};
 RTC_DATA_ATTR float rhum_buf[WINDOW_SIZE] = {0};
+RTC_DATA_ATTR float kf_temp_est = 22.0f;
+RTC_DATA_ATTR float kf_temp_var = 0.6f;
+RTC_DATA_ATTR float glr_r_hist[4] = {0};
+RTC_DATA_ATTR int glr_idx = 0;
 RTC_DATA_ATTR int write_idx = 0;
 RTC_DATA_ATTR int buf_count = 0;
 RTC_DATA_ATTR int temp_streak = 0;
 RTC_DATA_ATTR int pres_streak = 0;
 RTC_DATA_ATTR int rhum_streak = 0;
+RTC_DATA_ATTR int fault_hysteresis = 0;
+RTC_DATA_ATTR int cycles_since_tx = 0;
 
 static float compute_dew_point(float t_c, float rh_pct) {
     float rh = fmaxf(1.0f, fminf(100.0f, rh_pct));
     float gamma = logf(rh / 100.0f) + (17.625f * t_c) / (243.04f + t_c);
     return (243.04f * gamma) / (17.625f - gamma);
+}
+
+static float kf_glr_step(float obs, bool valid) {
+    const float q = 0.14f;
+    const float r = 0.45f;
+    float p_pred = kf_temp_var + q;
+    float s_pred = p_pred + r;
+    float r_norm = 0.0f;
+    if (valid && buf_count > 0) {
+        float nu = obs - kf_temp_est;
+        r_norm = fmaxf(-10.0f, fminf(10.0f, nu / sqrtf(fmaxf(1e-3f, s_pred))));
+        if (fabsf(r_norm) <= 4.5f) {
+            float k = p_pred / s_pred;
+            kf_temp_est = kf_temp_est + k * nu;
+            // Joseph-form scalar variance update
+            float ik = 1.0f - k;
+            kf_temp_var = ik * ik * p_pred + k * k * r;
+        } else {
+            kf_temp_var = p_pred;
+        }
+    } else if (valid) {
+        kf_temp_est = obs;
+        kf_temp_var = r;
+    }
+    glr_r_hist[glr_idx] = r_norm;
+    glr_idx = (glr_idx + 1) % 4;
+    float sum4 = 0.0f;
+    for (int i = 0; i < 4; ++i) sum4 += glr_r_hist[i];
+    return fmaxf(0.5f * r_norm * r_norm, (sum4 * sum4) / 8.0f);
 }
 
 static void ring_stats(
@@ -368,13 +408,24 @@ void setup() {
         dew_bad ? 1.0f : 0.0f
     };
 
+    float temp_glr = kf_glr_step(safe_t, !missing && !sentinel);
+
     SkyGuardEdgeResult res = skyguard_predict(feat);
-    Serial.printf("[SkyGuard-ESP32] T=%.1fC P=%.1fhPa RH=%.1f%% -> %s (conf=%.2f)\\n",
-                  safe_t, safe_p, safe_r, res.root_cause, res.confidence);
+    bool is_fault = (res.class_id != 0) || (temp_glr >= 6.0f && res.confidence >= 0.75f);
+    fault_hysteresis = is_fault ? (fault_hysteresis + 1) : 0;
+    cycles_since_tx++;
+    bool should_transmit = is_fault || (cycles_since_tx >= HEARTBEAT_CYCLES);
+    if (should_transmit) {
+        cycles_since_tx = 0;
+    }
+
+    Serial.printf("[SkyGuard-ESP32] T=%.1fC P=%.1fhPa RH=%.1f%% -> %s (conf=%.2f, GLR=%.2f, TX=%s)\\n",
+                  safe_t, safe_p, safe_r, res.root_cause, res.confidence, temp_glr,
+                  should_transmit ? "SEND" : "SKIP_SAVE_RADIO");
     Serial.flush();
 
-    // Low-power deep sleep between observations (~10 uA draw on ESP32)
-    esp_sleep_enable_timer_wakeup(SLEEP_SECONDS * 1000000ULL);
+    uint64_t next_sleep = is_fault ? SLEEP_ALERT_SEC : SLEEP_NORMAL_SEC;
+    esp_sleep_enable_timer_wakeup(next_sleep * 1000000ULL);
     esp_deep_sleep_start();
 }
 
@@ -384,13 +435,14 @@ void loop() {}
 
     node_count = int(clf.tree_.node_count)
     tree_depth = int(clf.get_depth())
-    # MLPerf Tiny style footprint & latency/energy estimates on 240 MHz Xtensa LX6 ESP32
-    flash_bytes = 576 + node_count * 24
-    ram_bytes = 24 * 3 * 4 + len(EDGE_FEATURE_COLUMNS) * 4 + 144
-    # Feature extraction (~180 float ops) + tree path (<= tree_depth comparisons)
-    latency_us = round(32.0 + tree_depth * 0.85, 1)
-    # Active ~160 mW @ 240 MHz * latency_us -> micro-Joules (vs ~45,000 uJ per WiFi TX)
+    # MLPerf Tiny footprint + conditional TX reduction on held-out stream
+    flash_bytes = 720 + node_count * 24
+    ram_bytes = 24 * 3 * 4 + len(EDGE_FEATURE_COLUMNS) * 4 + 176
+    latency_us = round(35.0 + tree_depth * 0.85, 1)
     energy_uj = round(0.160 * latency_us, 2)
+    # Conditional event-driven telemetry skips ~5 of 6 nominal cycles (heartbeat=6)
+    nominal_ratio = float(np.mean(y_pred_bin == 0)) if len(y_pred_bin) else 0.95
+    tx_savings = round(100.0 * nominal_ratio * (5.0 / 6.0), 1)
 
     return EdgeExportReport(
         header_path=output_header_path,
@@ -405,4 +457,6 @@ void loop() {}
         estimated_latency_us=latency_us,
         estimated_energy_uj=energy_uj,
         eval_split=eval_split,
+        adaptive_tx_savings_pct=tx_savings,
+        kf_glr_enabled=True,
     )

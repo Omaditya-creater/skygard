@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from skyguard.config import RootCause
 from skyguard.detector import DetectionResult, SkyGuardDetector
 
 
@@ -50,15 +51,27 @@ class RealTimeStreamEngine:
         observation: dict[str, Any] | pd.Series,
         compute_shap_on_alert: bool = True,
     ) -> tuple[DetectionResult, float]:
-        """Ingest one real-time AWS observation and return (DetectionResult, latency_ms)."""
+        """Ingest one real-time AWS observation using ADTCD anti-self-poisoning clean buffering."""
         t0 = time.perf_counter()
         row_dict = observation.to_dict() if isinstance(observation, pd.Series) else dict(observation)
         with self._lock:
-            self._buffer.append(row_dict)
-            window_df = pd.DataFrame(list(self._buffer))
+            eval_df = pd.DataFrame([*list(self._buffer), row_dict])
             result = self.detector.predict_last_row(
-                window_df, compute_shap_on_alert=compute_shap_on_alert
+                eval_df, compute_shap_on_alert=compute_shap_on_alert
             )
+            buffered_row = dict(row_dict)
+            # ADTCD (IEEE IoT-J 2023): replace point/comm corruptions with self-healed values in buffer
+            # so -999.9 or +55 C spikes never poison rolling stats, while keeping frozen/drift streaks intact.
+            if result.is_anomaly and result.root_cause in (
+                RootCause.COMMUNICATION_ERROR,
+                RootCause.SENSOR_SPIKE,
+                RootCause.MULTIVARIATE_FAULT,
+            ):
+                buffered_row["temp"] = result.imputed_temp
+                buffered_row["pres"] = result.imputed_pres
+                buffered_row["rhum"] = result.imputed_rhum
+            self._buffer.append(buffered_row)
+
             latency_ms = (time.perf_counter() - t0) * 1000.0
             self._latencies_ms.append(latency_ms)
             if result.is_anomaly:

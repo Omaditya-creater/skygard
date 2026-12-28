@@ -1,16 +1,20 @@
 {
-  "model_version": "skyguard-hybrid-2.0.0",
+  "model_version": "skyguard-hybrid-3.0.0",
   "metrics": {
     "precision": 0.9504,
     "recall": 0.8647,
     "f1": 0.9055,
-    "roc_auc": 0.9925,
-    "pr_auc": 0.9124,
+    "roc_auc": 0.9921,
+    "pr_auc": 0.9152,
     "mcc": 0.9038,
     "f05": 0.9319,
     "f2": 0.8806,
     "prc_random_baseline": 0.03037,
-    "pr_auc_lift": 30.05,
+    "pr_auc_lift": 30.14,
+    "event_recall": 1.0,
+    "event_precision": 0.8846,
+    "event_f1": 0.9388,
+    "oneliner_f1": 0.2086,
     "false_positive_rate_clean": 0.00141,
     "mean_detection_delay_hours": 0.77,
     "root_cause_accuracy_on_anomalies": 0.8571,
@@ -67,7 +71,8 @@
     "baseline_recall": 0.1805,
     "baseline_f1": 0.2308,
     "baseline_pr_auc": 0.2059,
-    "baseline_weather_false_alarms": 4.0
+    "baseline_weather_false_alarms": 4.0,
+    "oneliner_diff_f1": 0.2086
   },
   "imputation_rmse": {
     "temp": 0.996,
@@ -80,11 +85,14 @@
     "rhum": 5.695
   },
   "model_diagnostics": {
-    "rf_fault_oob_score": 0.9664,
-    "rf_cause_oob_score": 0.9852,
+    "rf_fault_oob_score": 0.9667,
+    "rf_cause_oob_score": 0.9851,
     "subspace_iso_enabled": true,
     "gbdt_hybrid_enabled": true,
-    "imputer_mode": "residual+dew_point_aekr"
+    "kalman_glr_enabled": true,
+    "dempster_shafer_fusion": true,
+    "conformal_calibration_n": 4380,
+    "imputer_mode": "residual+dew_point_aekr+icp"
   },
   "lstm_autoencoder": {
     "seq_len": 24,
@@ -257,9 +265,9 @@
   "stream_stats": {
     "total_processed": 240,
     "total_alerts": 1,
-    "mean_latency_ms": 128.73,
-    "p95_latency_ms": 140.05,
-    "max_latency_ms": 179.29
+    "mean_latency_ms": 143.14,
+    "p95_latency_ms": 155.1,
+    "max_latency_ms": 192.52
   },
   "health_report": {
     "station": "10637",
@@ -275,6 +283,13 @@
       "pres": 0.96,
       "rhum": 8.52
     },
+    "estimated_rul_hours": {
+      "temp": null,
+      "pres": null,
+      "rhum": null
+    },
+    "min_rul_hours": null,
+    "adaptive_sampling_mode": "SENTINEL_BURST",
     "maintenance_actions": [
       "All sensors operating within WMO tolerances; continue routine monitoring."
     ]
@@ -284,13 +299,15 @@
     "sketch_path": "E:\\SkyGuard Ai\\firmware\\esp32_skyguard\\esp32_skyguard.ino",
     "tree_depth": 7,
     "node_count": 35,
-    "estimated_flash_bytes": 1416,
-    "estimated_ram_bytes": 520,
+    "estimated_flash_bytes": 1560,
+    "estimated_ram_bytes": 552,
     "edge_binary_f1": 0.8182,
     "edge_pr_auc": 0.8381,
     "edge_mcc": 0.821,
-    "estimated_latency_us": 38.0,
-    "estimated_energy_uj": 6.08,
-    "eval_split": "heldout_weekly_blocks"
+    "estimated_latency_us": 41.0,
+    "estimated_energy_uj": 6.56,
+    "eval_split": "heldout_weekly_blocks",
+    "adaptive_tx_savings_pct": 78.8,
+    "kf_glr_enabled": true
   }
 }

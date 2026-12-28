@@ -339,3 +339,90 @@ def test_paper_upgrades_calibration_physics_and_hazard_ranking(tmp_path: Path) -
     assert "Serial.flush();" in sketch_txt
     assert edge.estimated_latency_us > 0.0
     assert edge.eval_split in {"heldout_chronological", "train_fallback"}
+    assert edge.kf_glr_enabled is True
+    assert 0.0 <= edge.adaptive_tx_savings_pct <= 100.0
+    assert "kf_glr_step(" in sketch_txt
+    assert "should_transmit" in sketch_txt
+
+
+def test_ieee_conformal_rul_glr_evaluation_and_adtcd_buffer() -> None:
+    """Verify IEEE TPAMI/TKDE/IoT-J/ICDE/TITS/ISSC additions and ADTCD clean buffering."""
+    from skyguard.evaluation import evaluate_predictions
+
+    # 1. New IEEE feature columns must be finite and extracted cleanly
+    train_df = _make_synthetic_clean_aws(280)
+    feats = extract_features(train_df)
+    ieee_cols = (
+        "temp_glr_stat",
+        "pres_glr_stat",
+        "rhum_glr_stat",
+        "temp_conv_hp",
+        "pres_conv_hp",
+        "graph_laplacian_temp_z",
+    )
+    for col in ieee_cols:
+        assert col in FEATURE_COLUMNS
+        assert col in feats.columns
+        assert int(feats[col].isna().sum()) == 0
+
+    # 2. Fit detector and confirm conformal calibration, RUL estimation, and DS fusion outputs
+    detector = SkyGuardDetector().fit(train_df)
+    diag = detector.get_model_diagnostics()
+    assert int(diag["conformal_calibration_n"]) > 0
+    assert set(CORE_PARAMETERS).issubset(set(detector._cal_impute_q95.keys()))
+
+    test_df = _make_synthetic_clean_aws(140)
+    for k, idx in enumerate(range(80, 130)):
+        test_df.loc[idx, "temp"] = float(test_df.loc[idx, "temp"]) + 3.2 * ((k + 1) / 50.0)
+    pred = detector.predict_dataframe(test_df, compute_shap=False)
+    for col in (
+        "conformal_p_value",
+        "imputed_temp_ci95",
+        "imputed_pres_ci95",
+        "imputed_rhum_ci95",
+        "kf_glr_score",
+        "adaptive_sampling_mode",
+    ):
+        assert col in pred.columns
+    lstm_res = detector.lstm_ae.score(test_df)
+    assert lstm_res.latent_nll is not None and len(lstm_res.latent_nll) == len(test_df)
+    assert ((pred["conformal_p_value"] > 0.0) & (pred["conformal_p_value"] <= 1.0)).all()
+    assert float(pred["imputed_temp_ci95"].iloc[-1]) > 0.0
+
+    health = detector.assess_sensor_health(pred, station_id="TEST01", window_hours=140)
+    assert health.estimated_rul_hours is not None
+    assert "temp" in health.estimated_rul_hours
+
+    # 3. Wu & Keogh episode/event F1 + 1-liner baseline check
+    truth = test_df.copy()
+    truth["is_anomaly"] = 0
+    truth["episode_id"] = ""
+    truth["true_root_cause"] = RootCause.NORMAL.value
+    truth.loc[110:129, "is_anomaly"] = 1
+    truth.loc[110:129, "episode_id"] = "EP_DRIFT_TEST"
+    truth.loc[110:129, "true_root_cause"] = RootCause.CALIBRATION_DRIFT.value
+    ev = evaluate_predictions(truth, pred)
+    assert 0.0 <= ev.event_f1 <= 1.0
+    assert 0.0 <= ev.event_recall <= 1.0
+    assert 0.0 <= ev.oneliner_f1 <= 1.0
+
+    # 4. ADTCD anti-self-poisoning stream buffer replaces -999.9 / +55C faults with imputed values
+    engine = RealTimeStreamEngine(detector, window_hours=72)
+    warm = _make_synthetic_clean_aws(80)
+    engine.warm_up(warm)
+
+    fault_row = warm.iloc[-1].to_dict()
+    fault_row["time"] = pd.Timestamp("2025-05-05 00:00:00+00:00")
+    fault_row["temp"] = -999.9
+    fault_row["rhum"] = -999.9
+    res_fault, _ = engine.process_observation(fault_row, compute_shap_on_alert=False)
+    assert res_fault.is_anomaly is True
+    assert res_fault.root_cause == RootCause.COMMUNICATION_ERROR
+    assert -60.0 < float(engine._buffer[-1]["temp"]) < 60.0
+    assert 0.0 <= float(engine._buffer[-1]["rhum"]) <= 100.0
+    assert res_fault.conformal_p_value is not None
+
+    next_clean = warm.iloc[-1].to_dict()
+    next_clean["time"] = pd.Timestamp("2025-05-05 01:00:00+00:00")
+    res_next, _ = engine.process_observation(next_clean, compute_shap_on_alert=False)
+    assert res_next.is_anomaly is False

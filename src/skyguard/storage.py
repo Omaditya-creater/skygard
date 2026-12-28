@@ -540,6 +540,8 @@ class SkyGuardRepository:
         severity: str | None = None,
         status: str | None = None,
         category: str | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
         live_only: bool = False,
     ) -> str:
         """Export filtered alerts to CSV preserving original observed values and detection metadata."""
@@ -548,6 +550,8 @@ class SkyGuardRepository:
             severity=severity,
             status=status,
             category=category,
+            start_time=start_time,
+            end_time=end_time,
             live_only=live_only,
             limit=10000,
         )

@@ -1484,15 +1484,19 @@ function renderObservationOutcome(data, tVal, pVal, rVal) {
     ? `QUARANTINED SENSOR FAULT (${String(data.severity || '').toUpperCase()})`
     : (mode === 'emergency' ? `VERIFIED WEATHER EMERGENCY (${da.hazard_type})` : 'NORMAL VERIFIED');
   const imp = data.imputed_estimates || {};
+  const ci = data.imputed_uncertainty_ci95 || {};
   const confPct = Math.round((data.confidence_indicator || 0) * 100);
+  const confP = typeof data.conformal_p_value === 'number' ? data.conformal_p_value.toFixed(3) : '--';
+  const glrVal = typeof data.kf_glr_score === 'number' ? data.kf_glr_score.toFixed(2) : '--';
+  const sampMode = data.adaptive_sampling_mode || 'SPARSE_NORMAL';
   const affectedList = (data.affected_parameters || []).map(escHtml).join(', ') || 'None';
   box.innerHTML = `
     <div><span class="badge ${badgeCls}">${escHtml(statusLabel)}</span>
-    <strong>${escHtml(data.root_cause)}</strong> &nbsp;·&nbsp; <span class="mono">Confidence ${confPct}% · ${escHtml(data.latency_ms)} ms</span></div>
-    <div><strong>Assimilation gate:</strong> <span class="mono">${escHtml(da.assimilation_action || 'TRUST_RAW')}</span> &nbsp;·&nbsp; <strong>Affected:</strong> ${affectedList}</div>
+    <strong>${escHtml(data.root_cause)}</strong> &nbsp;·&nbsp; <span class="mono">Conf ${confPct}% · Conformal p=${escHtml(confP)} · KF-GLR ${escHtml(glrVal)} · ${escHtml(data.latency_ms)} ms</span></div>
+    <div><strong>Assimilation gate:</strong> <span class="mono">${escHtml(da.assimilation_action || 'TRUST_RAW')}</span> &nbsp;·&nbsp; <strong>Sampling:</strong> <span class="mono">${escHtml(sampMode)}</span> &nbsp;·&nbsp; <strong>Affected:</strong> ${affectedList}</div>
     <div><strong>SHAP / Physics:</strong> ${escHtml(data.explanation)}</div>
     <div><strong>IMD advisory:</strong> ${escHtml(da.advisory_message || '')}</div>
-    <div><strong>Self-healed estimate:</strong> <span class="mono">T=${escHtml(imp.temperature_c)} °C · P=${escHtml(imp.pressure_hpa)} hPa · RH=${escHtml(imp.relative_humidity_pct)}%</span></div>
+    <div><strong>Self-healed estimate (95% Conformal CI):</strong> <span class="mono">T=${escHtml(imp.temperature_c)}±${escHtml(ci.temperature_c ?? '--')} °C · P=${escHtml(imp.pressure_hpa)}±${escHtml(ci.pressure_hpa ?? '--')} hPa · RH=${escHtml(imp.relative_humidity_pct)}±${escHtml(ci.relative_humidity_pct ?? '--')}%</span></div>
   `;
   showToast(data.is_anomaly ? `Quarantined ${data.root_cause}` : (mode === 'emergency' ? `IMD Warning: ${da.hazard_type}` : 'Telemetry verified normal'));
 }
@@ -2199,6 +2203,9 @@ async function loadMetricsAndStations(preferredStationId = null) {
     const f05Val = typeof m.f05 === 'number' ? (m.f05 * 100).toFixed(1) + '%' : '--';
     const f2Val = typeof m.f2 === 'number' ? (m.f2 * 100).toFixed(1) + '%' : '--';
     const prLift = typeof m.pr_auc_lift === 'number' ? `${m.pr_auc_lift}x` : '--';
+    const evF1Val = typeof m.event_f1 === 'number' ? (m.event_f1 * 100).toFixed(1) + '%' : '--';
+    const evRecVal = typeof m.event_recall === 'number' ? (m.event_recall * 100).toFixed(1) + '%' : '--';
+    const oneF1Val = typeof m.oneliner_f1 === 'number' ? (m.oneliner_f1 * 100).toFixed(1) + '%' : '--';
 
     document.getElementById('kpiPerf').textContent = `${f1Pct}% / ${prAuc}`;
     document.getElementById('kpiPerfSub').textContent = `P ${precPct}% · R ${recPct}% · MCC ${mccVal} · ROC ${rocAuc}`;
@@ -2208,7 +2215,8 @@ async function loadMetricsAndStations(preferredStationId = null) {
       <div class="eval-item"><div class="kpi-lbl">Precision / Recall / F1</div><div class="kpi-val">${precPct}% · ${recPct}% · ${f1Pct}%</div></div>
       <div class="eval-item"><div class="kpi-lbl">MCC / F0.5 / F2</div><div class="kpi-val">${mccVal} · ${f05Val} · ${f2Val}</div></div>
       <div class="eval-item"><div class="kpi-lbl">ROC-AUC / PR-AUC (Lift)</div><div class="kpi-val">${rocAuc} · ${typeof m.pr_auc === 'number' ? m.pr_auc.toFixed(4) : '--'} (${prLift})</div></div>
-      <div class="eval-item"><div class="kpi-lbl">vs Threshold baseline</div><div class="kpi-val">${baseF1}% (+${deltaF1} pts)</div></div>
+      <div class="eval-item"><div class="kpi-lbl">Event-Level F1 / Recall (Wu-Keogh)</div><div class="kpi-val">${evF1Val} · ${evRecVal}</div></div>
+      <div class="eval-item"><div class="kpi-lbl">vs Threshold / 1-Line Baselines</div><div class="kpi-val">${baseF1}% (+${deltaF1} pts) · 1-Line ${oneF1Val}</div></div>
       <div class="eval-item"><div class="kpi-lbl">Imputation RMSE (T / P / RH)</div><div class="kpi-val">${imp.temp ?? '--'} °C · ${imp.pres ?? '--'} hPa · ${imp.rhum ?? '--'}%</div></div>
     `;
   }
@@ -2216,9 +2224,11 @@ async function loadMetricsAndStations(preferredStationId = null) {
   if (eData && eData.node_count !== undefined) {
     const latText = eData.estimated_latency_us ? `${eData.estimated_latency_us} us · ${eData.estimated_energy_uj ?? '--'} uJ` : 'Local ESP32 node';
     const prText = eData.edge_pr_auc ? `PR-AUC ${Number(eData.edge_pr_auc).toFixed(3)} · MCC ${Number(eData.edge_mcc || 0).toFixed(3)}` : 'Zero dynamic alloc';
+    const txSaveText = typeof eData.adaptive_tx_savings_pct === 'number' ? ` · ${eData.adaptive_tx_savings_pct.toFixed(1)}% LoRa/WiFi TX saved` : '';
+    const kfTag = eData.kf_glr_enabled ? ' + KF-GLR' : '';
     document.getElementById('edgeKpis').innerHTML = `
-      <div class="card"><div class="kpi-lbl">Model footprint</div><div class="kpi-val">${eData.estimated_flash_bytes} B</div><div class="meta-text">Flash (~1.5 KB)</div></div>
-      <div class="card"><div class="kpi-lbl">RAM usage</div><div class="kpi-val">${eData.estimated_ram_bytes} B</div><div class="meta-text">${prText}</div></div>
+      <div class="card"><div class="kpi-lbl">Model footprint</div><div class="kpi-val">${eData.estimated_flash_bytes} B</div><div class="meta-text">Flash${kfTag}</div></div>
+      <div class="card"><div class="kpi-lbl">RAM usage</div><div class="kpi-val">${eData.estimated_ram_bytes} B</div><div class="meta-text">${prText}${txSaveText}</div></div>
       <div class="card"><div class="kpi-lbl">Tree size</div><div class="kpi-val">${eData.node_count} nodes</div><div class="meta-text">Max depth ${eData.tree_depth}</div></div>
       <div class="card"><div class="kpi-lbl">Edge held-out F1</div><div class="kpi-val">${(eData.edge_binary_f1 * 100).toFixed(1)}%</div><div class="meta-text">${latText}</div></div>
     `;
@@ -2252,17 +2262,24 @@ function applyStationHealthUi(h) {
   const cls = h.overall_status === 'HEALTHY' ? 'healthy' : 'degrading';
   document.getElementById('kpiHealth').innerHTML = `${escHtml(h.overall_score)}% <span class="badge ${cls}">${escHtml(h.overall_status)}</span>`;
   const ps = h.parameter_scores || {};
-  document.getElementById('kpiHealthParams').textContent = `Temp ${ps.temp}% · Pres ${ps.pres}% · Hum ${ps.rhum}%`;
+  const minRulTxt = (h.min_rul_hours !== undefined && h.min_rul_hours !== null)
+    ? ` · Min RUL ${h.min_rul_hours}h (${h.adaptive_sampling_mode || 'SPARSE_NORMAL'})`
+    : '';
+  document.getElementById('kpiHealthParams').textContent = `Temp ${ps.temp}% · Pres ${ps.pres}% · Hum ${ps.rhum}%${minRulTxt}`;
 
   const names = { temp: 'Temperature sensor (°C)', pres: 'Pressure sensor (hPa)', rhum: 'Humidity sensor (%)' };
+  const ruls = h.estimated_rul_hours || {};
   document.getElementById('healthCards').innerHTML = ['temp', 'pres', 'rhum'].map(k => {
     const sc = Number(ps[k]) || 0;
     const color = sc >= 85 ? '#4cc38a' : sc >= 65 ? '#eab308' : '#e5484d';
     const st = (h.parameter_statuses || {})[k] || 'HEALTHY';
+    const rulVal = ruls[k];
+    const rulDisplay = (rulVal !== undefined && rulVal !== null) ? `${escHtml(rulVal)} h` : '--';
     return `<div class="card">
       <div class="kpi-lbl">${names[k]}</div>
       <div class="kpi-val">${sc}% <span class="badge ${st === 'HEALTHY' ? 'healthy' : 'degrading'}">${escHtml(st)}</span></div>
       <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(0, Math.min(100, sc))}%; background-color:${color};"></div></div>
+      <div class="meta-text" style="margin-top:6px;">Kalman-Wiener Est. RUL: <span class="mono">${rulDisplay}</span></div>
     </div>`;
   }).join('');
   document.getElementById('maintList').innerHTML = (h.maintenance_actions || []).map(a => `<li>${escHtml(a)}</li>`).join('');

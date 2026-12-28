@@ -42,6 +42,10 @@ class EvaluationSummary:
     f2: float = 0.0
     prc_random_baseline: float = 0.0
     pr_auc_lift: float = 0.0
+    event_recall: float = 0.0
+    event_precision: float = 0.0
+    event_f1: float = 0.0
+    oneliner_f1: float = 0.0
 
 
 def run_threshold_rolling_baseline(
@@ -148,6 +152,46 @@ def evaluate_predictions(
     f2 = float(fbeta_score(y_true, y_pred, beta=2.0, zero_division=0))
     pr_lift = (pr_auc / pos_rate) if pos_rate > 1e-6 else 0.0
 
+    # Wu & Keogh (IEEE ICDE/TKDE 2022) episode/event-level evaluation & universal one-liner check
+    detected_eps = 0
+    total_eps = 0
+    if "episode_id" in truth.columns:
+        anom_eps = truth.loc[truth["is_anomaly"] == 1, "episode_id"].dropna().astype(str)
+        unique_eps = [ep for ep in anom_eps[anom_eps != ""].unique()]
+        total_eps = len(unique_eps)
+        for ep in unique_eps:
+            ep_idx = truth.index[(truth["episode_id"].astype(str) == ep) & (truth["is_anomaly"] == 1)].tolist()
+            if ep_idx and any(y_pred[idx] == 1 for idx in ep_idx):
+                detected_eps += 1
+    ev_recall = float(detected_eps / max(1, total_eps)) if total_eps > 0 else float(recall_score(y_true, y_pred, zero_division=0))
+
+    # Count contiguous predicted anomaly runs vs overlaps with y_true
+    pred_runs: list[tuple[int, int]] = []
+    in_run = False
+    run_start = 0
+    for idx_i, flag in enumerate(y_pred):
+        if flag == 1 and not in_run:
+            in_run = True
+            run_start = idx_i
+        elif flag == 0 and in_run:
+            pred_runs.append((run_start, idx_i - 1))
+            in_run = False
+    if in_run:
+        pred_runs.append((run_start, len(y_pred) - 1))
+    hit_runs = sum(1 for a, b in pred_runs if y_true[a : b + 1].any())
+    ev_prec = float(hit_runs / max(1, len(pred_runs))) if pred_runs else 0.0
+    ev_f1 = (2.0 * ev_prec * ev_recall / (ev_prec + ev_recall)) if (ev_prec + ev_recall) > 0.0 else 0.0
+
+    # Universal 1-line diff check (Wu & Keogh Eq. 3): max over parameters of |diff(TS)| > 4 * rolling_std(|diff|)
+    one_pred = np.zeros(len(truth), dtype=int)
+    for col in CORE_PARAMETERS:
+        s = pd.to_numeric(truth[col], errors="coerce").ffill().bfill().fillna(0.0)
+        d1 = s.diff(1).abs().fillna(0.0)
+        th = d1.rolling(24, min_periods=1).mean() + 4.0 * d1.rolling(24, min_periods=1).std().fillna(0.5).clip(lower=0.5)
+        one_pred = np.maximum(one_pred, (d1 > th).astype(int))
+    one_f1 = float(f1_score(y_true, one_pred, zero_division=0))
+    baseline_comparison["oneliner_diff_f1"] = round(one_f1, 4)
+
     return EvaluationSummary(
         precision=round(float(precision_score(y_true, y_pred, zero_division=0)), 4),
         recall=round(float(recall_score(y_true, y_pred, zero_division=0)), 4),
@@ -166,6 +210,10 @@ def evaluate_predictions(
         f2=round(f2, 4),
         prc_random_baseline=round(pos_rate, 5),
         pr_auc_lift=round(pr_lift, 2),
+        event_recall=round(ev_recall, 4),
+        event_precision=round(ev_prec, 4),
+        event_f1=round(ev_f1, 4),
+        oneliner_f1=round(one_f1, 4),
     )
 
 

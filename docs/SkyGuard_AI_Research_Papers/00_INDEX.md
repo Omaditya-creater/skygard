@@ -1,8 +1,8 @@
 # SkyGuard AI — Curated Research Papers Archive
 
-This archive bundles **37 verified open-access full-text research papers** mapped directly to every module of **SkyGuard AI**, plus direct publisher/portal links for journal-gated works.
+This archive bundles **45 verified open-access full-text research papers** (including **8 peer-reviewed IEEE Research Papers** in `08_IEEE_Research_Papers/`) mapped directly to every module of **SkyGuard AI**, plus verified Google Scholar / IEEE Xplore DOIs and publisher links for paywalled works.
 
-## Included Full-Text PDFs (37 Papers)
+## Included Full-Text PDFs (45 Papers)
 
 | # | File in Archive | Paper | SkyGuard AI Module | Source / License |
 | :--- | :--- | :--- | :--- | :--- |
@@ -43,6 +43,28 @@ This archive bundles **37 verified open-access full-text research papers** mappe
 | 35 | `07_Evaluation_and_Tools/35_Davis_2006_Precision_Recall_vs_ROC_ICML.pdf` | Davis & Goadrich (2006) — The Relationship Between Precision-Recall and ROC Curves (ICML 2006) | `evaluation.py (pr_auc vs roc_auc)` | KU Leuven Lirias open PDF |
 | 36 | `07_Evaluation_and_Tools/36_Saito_2015_Precision_Recall_Imbalanced_PLOS.pdf` | Saito & Rehmsmeier (2015) — The Precision-Recall Plot Is More Informative than the ROC Plot When Evaluating Binary Classifiers on Imbalanced Datasets (PLOS ONE, DOI: 10.1371/journal.pone.0118432) | `evaluation.py (imbalanced anomaly evaluation)` | CC BY (PLOS ONE / PMC) |
 | 37 | `07_Evaluation_and_Tools/37_Pedregosa_2011_Scikit_Learn_JMLR.pdf` | Pedregosa et al. (2011) — Scikit-learn: Machine Learning in Python (JMLR 12, 2825-2830) | `detector.py, edge_export.py, preprocessing.py, evaluation.py` | JMLR Open Access |
+| 38 | `08_IEEE_Research_Papers/38_Jin_2024_IEEE_TPAMI_GNN_Time_Series_Survey.pdf` | Jin, Koh, Wen, Zambon, Alippi, Webb, King, & Pan (2024) — A Survey on Graph Neural Networks for Time Series: Forecasting, Classification, Imputation, and Anomaly Detection (IEEE TPAMI, DOI: 10.1109/TPAMI.2024.3443141, arXiv:2307.03759) | `features.py (graph_laplacian_temp_z), detector.py` | arXiv non-exclusive distribution license |
+| 39 | `08_IEEE_Research_Papers/39_Ho_2024_IEEE_TPAMI_Graph_Anomaly_Time_Series.pdf` | Ho, Karami, & Armanfard (2024/2025) — Graph Anomaly Detection in Time Series: A Survey (IEEE TPAMI, arXiv:2302.00058) | `features.py (spatial graph residual), detector.py (SUBSPACE_ISO_COLUMNS)` | arXiv non-exclusive distribution license |
+| 40 | `08_IEEE_Research_Papers/40_Liu_2021_IEEE_JIOT_AMCNN_LSTM_IIoT.pdf` | Liu, Garg, Nie, Zhang, Xiong, Kang, & Hossain (2021) — Deep Anomaly Detection for Time-series Data in Industrial IoT: A Communication-Efficient On-device Federated Learning Approach (IEEE IoT-J, DOI: 10.1109/JIOT.2020.3011726, arXiv:2007.09712) | `features.py (temp_conv_hp, pres_conv_hp), edge_export.py (conditional TX gate)` | arXiv non-exclusive distribution license |
+| 41 | `08_IEEE_Research_Papers/41_Zhang_2022_IEEE_TKDE_Unsupervised_MultiSensor_Anomaly.pdf` | Zhang, Chen, Wang, & Pan (2022) — Unsupervised Deep Anomaly Detection for Multi-Sensor Time-Series Signals (IEEE TKDE, arXiv:2107.12626) | `features.py (1D high-pass conv residuals), lstm_autoencoder.py` | arXiv non-exclusive distribution license |
+| 42 | `08_IEEE_Research_Papers/42_Yang_2022_IEEE_TNSE_Group_Anomaly_QuasiPeriodic.pdf` | Yang, Dou, Luo, Wang, & Poor (2022) — Robust Group Anomaly Detection for Quasi-Periodic Network Time Series / seq2GMM (IEEE TNSE, DOI: 10.1109/TNSE.2022.3170364, arXiv:2506.16815) | `lstm_autoencoder.py (_fit_latent_gmm, _latent_energy, latent_nll)` | arXiv non-exclusive distribution license |
+| 43 | `08_IEEE_Research_Papers/43_Wu_Keogh_2022_IEEE_ICDE_TSAD_Benchmarks.pdf` | Wu & Keogh (2022) — Current Time Series Anomaly Detection Benchmarks are Flawed and are Creating the Illusion of Progress (IEEE ICDE / TKDE, DOI: 10.1109/ICDE53745.2022.00116, arXiv:2009.13807) | `evaluation.py (event_recall, event_precision, event_f1, oneliner_f1)` | arXiv non-exclusive distribution license |
+| 44 | `08_IEEE_Research_Papers/44_Lu_2026_IEEE_ISSC_Adaptive_Sampling_WSN.pdf` | Lu, Sun, Jiang, & Butler (2026) — Adaptive Sampling for Spatiotemporal Anomaly Monitoring in Wireless Sensor Networks (IEEE ISSC, arXiv:2607.15235) | `features.py (_kalman_filter_glr), detector.py (adaptive_sampling_mode), edge_export.py` | arXiv non-exclusive distribution license |
+| 45 | `08_IEEE_Research_Papers/45_Wang_2020_IEEE_TITS_AEKF_Sensor_Recovery.pdf` | Wang, Masoud, & Khojandi (2020) — Real-Time Sensor Anomaly Detection and Recovery in Connected Automated Vehicle Sensors (IEEE TITS, DOI: 10.1109/TITS.2020.2970295, arXiv:1911.01531) | `features.py (Joseph KF residual), edge_export.py (kf_glr_step), detector.py` | arXiv non-exclusive distribution license |
+
+## Google Scholar / IEEE Xplore Papers (Verified DOIs & Implemented Methods)
+These peer-reviewed IEEE Xplore articles were discovered via OpenAlex / Google Scholar metadata queries (abstract/DOI only; publisher full-text PDFs are paywalled on IEEE Xplore and were not auto-downloaded per license/access rules):
+
+| Authors & Year | Venue / Official DOI Link | Method Implemented in SkyGuard AI | Module |
+| :--- | :--- | :--- | :--- |
+| Xu et al. (2023) | IEEE Internet of Things Journal — [DOI: 10.1109/JIOT.2023.3265964](https://doi.org/10.1109/JIOT.2023.3265964) | ADTCD anti-self-poisoning stream buffer substitution (`COMMUNICATION_ERROR`, `SENSOR_SPIKE`, `MULTIVARIATE_FAULT`) | `streaming.py` |
+| Attarha & Förster (2024) | IEEE Sensors Journal — [DOI: 10.1109/JSEN.2024.3451349](https://doi.org/10.1109/JSEN.2024.3451349) | AssureSense distributed sensor QC & event hysteresis | `detector.py, edge_export.py` |
+| Shinkle & Mahapatra (2025) | IEEE PES General Meeting — [DOI: 10.1109/PESGM52009.2025.11225734](https://doi.org/10.1109/PESGM52009.2025.11225734) | Distribution-free Inductive Conformal Prediction (`conformal_p_value`, 95% imputation CI) | `detector.py, api.py, web_ui.py` |
+| Nguyen et al. (2025) | IEEE Access — [DOI: 10.1109/ACCESS.2025.3643521](https://doi.org/10.1109/ACCESS.2025.3643521) | Two-stage Kalman/Wiener drift-velocity Remaining Useful Life (`estimated_rul_hours`, `min_rul_hours`) | `detector.py, api.py, web_ui.py` |
+| Le et al. (2025) | IEEE Sensors Journal — [DOI: 10.1109/JSEN.2025.3577122](https://doi.org/10.1109/JSEN.2025.3577122) | Dempster-Shafer multi-evidence belief fusion (`_dempster_shafer_belief`) | `detector.py` |
+| Wu et al. (2023) | IEEE Sensors Journal — [DOI: 10.1109/JSEN.2023.3287270](https://doi.org/10.1109/JSEN.2023.3287270) | Localized graph sensor correlation & fault isolation | `features.py` |
+| Dimitri et al. (2024) | IEEE MetroXRAINE — [DOI: 10.1109/MetroXRAINE62247.2024.10796616](https://doi.org/10.1109/MetroXRAINE62247.2024.10796616) | Graph-informed meteorological missing-value imputation | `detector.py` |
+| Abadade et al. (2023) | IEEE Access — [DOI: 10.1109/ACCESS.2023.3294111](https://doi.org/10.1109/ACCESS.2023.3294111) | TinyML edge deployment survey & conditional telemetry budgeting | `edge_export.py` |
 
 ## Additional Papers (Direct Browser Download Links)
 These publishers/portals require an interactive browser session (e.g., AMS, MIT Press, Elsevier, ResearchGate, or WMO Library), so their verified links are preserved here:

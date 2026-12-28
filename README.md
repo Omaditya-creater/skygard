@@ -8,13 +8,13 @@ SkyGuard AI implements a 6-stage ML & physics architecture operating strictly on
 - Atmospheric Pressure (`pres`, `hPa`)
 - Relative Humidity (`rhum`, `%`)
 
-### 6-Stage ML Architecture
-1. **Historical AWS Dataset + Live Sensor Data**: Multi-station 2025 Meteostat hourly telemetry + bounded real-time streaming buffer (`Temperature`, `Pressure`, `Humidity`).
+### 6-Stage ML & IEEE Research Architecture (`skyguard-hybrid-3.0.0`)
+1. **Historical AWS Dataset + Live Sensor Data**: Multi-station 2025 Meteostat hourly telemetry + ADTCD anti-self-poisoning real-time streaming buffer (`Temperature`, `Pressure`, `Humidity`).
 2. **Data Preprocessing** (`preprocessing.py`): Missing/sentinel telemetry detection, safe short-gap interpolation, cyclic diurnal/seasonal time features, and `StandardScaler`.
-3. **Anomaly Detection Models** (`IsolationForest` + `lstm_autoencoder.py`): Parallel unsupervised novelty scoring (`IsolationForest`) and Sequence-to-Sequence `LSTMAutoencoder` reconstruction error modeling over 12-hour multivariate windows.
-4. **Multivariate Consistency Analysis** (`features.py`, `detector.py`): Temporal dynamics, August-Roche-Magnus thermodynamic cross-sensor checks, spatial neighbor consensus, and supervised root-cause classification + self-healing imputation.
-5. **Explainable AI (SHAP)** (`explainer.py`): `shap.TreeExplainer` per-observation feature contributions across physical, spatial, and LSTM reconstruction error signals.
-6. **SkyGuard AI Dashboard** (`dashboard.py`): Interactive Plotly dashboard displaying Alerts, Severity, Confidence, Sensor Health, Imputed curves, and SHAP reasoning.
+3. **Anomaly Detection Models** (`IsolationForest` + `lstm_autoencoder.py`): Parallel full & subspace `IsolationForest`, Reverse-Target Attention `LSTMAutoencoder` with `seq2GMM` latent density scoring (`seq_len=24`), Joseph-form Kalman Filter + multi-window GLR (`_kalman_filter_glr`), and Dempster-Shafer belief fusion.
+4. **Multivariate Consistency Analysis** (`features.py`, `detector.py`): 70 temporal, Magnus thermodynamic, high-pass convolutional, EWMA/CUSUM drift, spatial Graph Laplacian, Inductive Conformal `p`-value / 95% CI, and Kalman-Wiener RUL features.
+5. **Explainable AI (SHAP)** (`explainer.py`): `shap.TreeExplainer` per-observation feature contributions across physical, spatial, GLR, and LSTM reconstruction error signals.
+6. **SkyGuard AI Dashboard & Edge AI** (`dashboard.py`, `web_ui.py`, `edge_export.py`): Interactive 3D station network & telemetry UI plus ESP32 firmware with on-device Kalman-GLR and conditional TX gating.
 
 ---
 

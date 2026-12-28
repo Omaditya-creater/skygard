@@ -94,6 +94,10 @@ def run_full_pipeline(
         "f2": eval_sum.f2,
         "prc_random_baseline": eval_sum.prc_random_baseline,
         "pr_auc_lift": eval_sum.pr_auc_lift,
+        "event_recall": eval_sum.event_recall,
+        "event_precision": eval_sum.event_precision,
+        "event_f1": eval_sum.event_f1,
+        "oneliner_f1": eval_sum.oneliner_f1,
         "false_positive_rate_clean": eval_sum.false_positive_rate_clean,
         "mean_detection_delay_hours": eval_sum.mean_detection_delay_hours,
         "root_cause_accuracy_on_anomalies": round(root_cause_acc, 4),
@@ -204,6 +208,9 @@ def run_full_pipeline(
             "overall_score": health_report.overall_score,
             "parameter_scores": health_report.parameter_scores,
             "drift_estimates": health_report.drift_estimates,
+            "estimated_rul_hours": health_report.estimated_rul_hours or {},
+            "min_rul_hours": health_report.min_rul_hours,
+            "adaptive_sampling_mode": health_report.adaptive_sampling_mode,
             "maintenance_actions": list(health_report.maintenance_actions),
         },
         "edge_esp32": {
@@ -219,6 +226,8 @@ def run_full_pipeline(
             "estimated_latency_us": edge_report.estimated_latency_us,
             "estimated_energy_uj": edge_report.estimated_energy_uj,
             "eval_split": edge_report.eval_split,
+            "adaptive_tx_savings_pct": edge_report.adaptive_tx_savings_pct,
+            "kf_glr_enabled": edge_report.kf_glr_enabled,
         },
     }
     report_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")

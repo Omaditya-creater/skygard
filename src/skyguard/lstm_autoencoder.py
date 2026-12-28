@@ -127,7 +127,7 @@ class _LSTMCell:
 
 @dataclass(frozen=True)
 class LSTMReconstructionResult:
-    """Per-timestep reconstruction error decomposition, Mahalanobis score, and attention."""
+    """Per-timestep reconstruction error decomposition, Mahalanobis score, latent NLL, and attention."""
 
     recon_mse: np.ndarray
     temp_err: np.ndarray
@@ -136,6 +136,7 @@ class LSTMReconstructionResult:
     anomaly_prob: np.ndarray
     attention_weights: np.ndarray | None = None
     mahalanobis_score: np.ndarray | None = None
+    latent_nll: np.ndarray | None = None
 
 
 class LSTMAutoencoder:
@@ -188,6 +189,10 @@ class LSTMAutoencoder:
         self._maha_cov_inv: np.ndarray = np.eye(3, dtype=float)
         self._maha_low: float = 0.5
         self._maha_high: float = 4.0
+        self._latent_means: np.ndarray = np.zeros((1, latent_dim), dtype=float)
+        self._latent_vars: np.ndarray = np.ones((1, latent_dim), dtype=float)
+        self._latent_low: float = 1.0
+        self._latent_high: float = 8.0
         self.is_fitted: bool = False
 
         rng = np.random.default_rng(random_state)
@@ -491,17 +496,24 @@ class LSTMAutoencoder:
 
         # Calibrate MSE quantiles & Malhotra (2016) Multivariate Mahalanobis covariance on held-out val
         val_recons: list[np.ndarray] = []
+        val_latents: list[np.ndarray] = []
         for start in range(0, len(val_windows), 512):
-            recon_b, _ = self._forward_batch(val_windows[start : start + 512])
+            recon_b, cache_b = self._forward_batch(val_windows[start : start + 512])
             val_recons.append(recon_b)
+            val_latents.append(cache_b[4])
         val_recon_all = np.vstack(val_recons)
+        val_z_all = np.vstack(val_latents)
         abs_vec = self._sensor_abs_errors(val_recon_all, val_windows)
         self._maha_mean = np.mean(abs_vec, axis=0)
         cov = np.cov(abs_vec, rowvar=False) if len(abs_vec) > 3 else np.eye(3, dtype=float) * 0.05
         cov = np.atleast_2d(cov) + 1e-4 * np.eye(3, dtype=float)
         self._maha_cov_inv = np.asarray(np.linalg.inv(cov), dtype=float)
 
-        val_res = self._compute_error_metrics(val_recon_all, val_windows, attn_all=None)
+        # Seq2GMM diagonal latent prototype mixture over clean validation latents (Yang et al., IEEE TNSE 2022)
+        k_modes = min(4, max(1, len(val_z_all) // 16))
+        self._fit_latent_gmm(val_z_all, k_modes=k_modes)
+
+        val_res = self._compute_error_metrics(val_recon_all, val_windows, attn_all=None, latent_z=val_z_all)
         self._err_low = float(np.quantile(val_res.recon_mse, 0.50))
         val_mse_tau = float(np.mean(val_res.recon_mse) + 3.0 * np.std(val_res.recon_mse))
         self._err_high = max(float(np.quantile(val_res.recon_mse, 0.99)), val_mse_tau, self._err_low + 0.02)
@@ -514,7 +526,47 @@ class LSTMAutoencoder:
         self._maha_low = float(np.quantile(maha_vals, 0.50))
         maha_tau = float(np.mean(maha_vals) + 3.0 * np.std(maha_vals))
         self._maha_high = max(float(np.quantile(maha_vals, 0.99)), maha_tau, self._maha_low + 0.5)
+
+        lat_vals = (
+            val_res.latent_nll
+            if val_res.latent_nll is not None
+            else np.zeros_like(val_res.recon_mse)
+        )
+        self._latent_low = float(np.quantile(lat_vals, 0.50))
+        lat_tau = float(np.mean(lat_vals) + 3.0 * np.std(lat_vals))
+        self._latent_high = max(float(np.quantile(lat_vals, 0.99)), lat_tau, self._latent_low + 1.0)
         return self
+
+    def _fit_latent_gmm(self, z_mat: np.ndarray, k_modes: int = 4) -> None:
+        """Fit compact K-mode diagonal Gaussian prototypes on clean encoder bottlenecks."""
+        if len(z_mat) == 0:
+            self._latent_means = np.zeros((1, self.latent_dim), dtype=float)
+            self._latent_vars = np.ones((1, self.latent_dim), dtype=float)
+            return
+        k = max(1, min(k_modes, len(z_mat)))
+        sample_idx = np.linspace(0, len(z_mat) - 1, num=k, dtype=int)
+        centers = z_mat[sample_idx].copy()
+        assign = np.zeros(len(z_mat), dtype=int)
+        for _ in range(8):
+            dists = np.sum((z_mat[:, np.newaxis, :] - centers[np.newaxis, :, :]) ** 2, axis=2)
+            assign = np.argmin(dists, axis=1)
+            for c_id in range(k):
+                members = z_mat[assign == c_id]
+                if len(members) > 0:
+                    centers[c_id] = np.mean(members, axis=0)
+        vars_mat = np.zeros((k, self.latent_dim), dtype=float)
+        global_var = np.maximum(np.var(z_mat, axis=0), 0.02)
+        for c_id in range(k):
+            members = z_mat[assign == c_id]
+            vars_mat[c_id] = np.maximum(np.var(members, axis=0), 0.02) if len(members) >= 3 else global_var
+        self._latent_means = centers
+        self._latent_vars = vars_mat
+
+    def _latent_energy(self, z_mat: np.ndarray) -> np.ndarray:
+        """Compute minimum diagonal Gaussian latent NLL distance across learned normal modes."""
+        diff = z_mat[:, np.newaxis, :] - self._latent_means[np.newaxis, :, :]
+        nll_per_mode = 0.5 * np.mean((diff * diff) / self._latent_vars[np.newaxis, :, :], axis=2)
+        return np.asarray(np.min(nll_per_mode, axis=1), dtype=float)
 
     @staticmethod
     def _sensor_abs_errors(recon_all: np.ndarray, windows: np.ndarray) -> np.ndarray:
@@ -528,8 +580,9 @@ class LSTMAutoencoder:
         recon_all: np.ndarray,
         windows: np.ndarray,
         attn_all: np.ndarray | None,
+        latent_z: np.ndarray | None = None,
     ) -> LSTMReconstructionResult:
-        """Compute per-sensor MSE, Multivariate Mahalanobis distance, and anomaly probability."""
+        """Compute per-sensor MSE, Mahalanobis distance, Seq2GMM latent NLL, and anomaly prob."""
         last_sq = (recon_all[:, -1, :3] - windows[:, -1, :3]) ** 2
         win_sq = np.mean((recon_all[:, :, :3] - windows[:, :, :3]) ** 2, axis=1)
         combined_sq = 0.75 * last_sq + 0.25 * win_sq
@@ -549,7 +602,15 @@ class LSTMAutoencoder:
 
         maha_denom = max(1e-4, self._maha_high - self._maha_low)
         maha_prob = np.clip((maha_dist - self._maha_low) / maha_denom, 0.0, 1.0)
-        prob = 0.55 * mse_prob + 0.45 * maha_prob
+
+        if latent_z is not None and len(getattr(self, "_latent_means", [])) > 0:
+            lat_nll = self._latent_energy(latent_z)
+            lat_denom = max(1e-4, self._latent_high - self._latent_low)
+            lat_prob = np.clip((lat_nll - self._latent_low) / lat_denom, 0.0, 1.0)
+            prob = 0.50 * mse_prob + 0.35 * maha_prob + 0.15 * lat_prob
+        else:
+            lat_nll = np.zeros_like(recon_mse)
+            prob = 0.55 * mse_prob + 0.45 * maha_prob
 
         return LSTMReconstructionResult(
             recon_mse=np.asarray(recon_mse, dtype=float),
@@ -559,10 +620,11 @@ class LSTMAutoencoder:
             anomaly_prob=np.asarray(prob, dtype=float),
             attention_weights=attn_all,
             mahalanobis_score=np.asarray(maha_dist, dtype=float),
+            latent_nll=np.asarray(lat_nll, dtype=float),
         )
 
     def score(self, df: pd.DataFrame) -> LSTMReconstructionResult:
-        """Compute reconstruction MSE, per-sensor errors, attention weights, and anomaly prob."""
+        """Compute reconstruction MSE, per-sensor errors, latent NLL, attention, and anomaly prob."""
         if not self.is_fitted:
             raise RuntimeError("LSTMAutoencoder must be fitted before calling score().")
 
@@ -571,16 +633,19 @@ class LSTMAutoencoder:
         windows = self._build_windows(scaled)
 
         recons: list[np.ndarray] = []
+        latents: list[np.ndarray] = []
         attn_list: list[np.ndarray] = []
         for start in range(0, len(windows), 512):
             xb = windows[start : start + 512]
             recon_b, cache = self._forward_batch(xb)
             recons.append(recon_b)
+            latents.append(cache[4])
             if cache[2] is not None:
                 attn_list.append(cache[2])
         recon_all = np.vstack(recons)
+        z_all = np.vstack(latents)
         attn_all = np.vstack(attn_list) if attn_list else None
-        return self._compute_error_metrics(recon_all, windows, attn_all)
+        return self._compute_error_metrics(recon_all, windows, attn_all, latent_z=z_all)
 
     def score_last(self, df: pd.DataFrame) -> LSTMReconstructionResult:
         """Fast single-window scoring for the final row in real-time streaming (~70x faster)."""
@@ -597,4 +662,4 @@ class LSTMAutoencoder:
         else:
             last_window = np.ascontiguousarray(scaled[-self.seq_len :])[np.newaxis, :, :]
         recon_b, cache = self._forward_batch(last_window)
-        return self._compute_error_metrics(recon_b, last_window, cache[2])
+        return self._compute_error_metrics(recon_b, last_window, cache[2], latent_z=cache[4])

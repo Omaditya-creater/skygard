@@ -52,6 +52,10 @@ SUBSPACE_ISO_COLUMNS: tuple[str, ...] = (
     "temp_var_ratio_6h",
     "pres_var_ratio_6h",
     "rhum_var_ratio_6h",
+    "temp_glr_stat",
+    "pres_glr_stat",
+    "rhum_glr_stat",
+    "graph_laplacian_temp_z",
 )
 
 
@@ -80,6 +84,12 @@ class DetectionResult:
     model_version: str = MODEL_VERSION
     pres_roc_3h: float = 0.0
     temp_roc_1h: float = 0.0
+    conformal_p_value: float = 1.0
+    imputed_temp_ci95: float = 1.5
+    imputed_pres_ci95: float = 1.0
+    imputed_rhum_ci95: float = 8.0
+    kf_glr_score: float = 0.0
+    adaptive_sampling_mode: str = "SPARSE_NORMAL"
 
 
 @dataclass(frozen=True)
@@ -94,6 +104,9 @@ class SensorHealthReport:
     drift_estimates: dict[str, float]
     anomaly_rate_pct: float
     maintenance_actions: tuple[str, ...]
+    estimated_rul_hours: dict[str, float | None] | None = None
+    min_rul_hours: float | None = None
+    adaptive_sampling_mode: str = "SPARSE_NORMAL"
 
 
 def _synthesize_training_faults(clean_df: pd.DataFrame, seed: int = 101) -> pd.DataFrame:
@@ -328,6 +341,8 @@ class SkyGuardDetector:
         self._spatial_imputers: dict[str, HistGradientBoostingRegressor] = {}
         self._temporal_imputers: dict[str, HistGradientBoostingRegressor] = {}
         self._td_spatial_imputer: HistGradientBoostingRegressor | None = None
+        self._cal_scores: np.ndarray = np.array([0.05, 0.15, 0.25, 0.35], dtype=float)
+        self._cal_impute_q95: dict[str, float] = {"temp": 1.8, "pres": 0.8, "rhum": 9.0}
         self.explainer: SkyGuardExplainer | None = None
         self.is_fitted: bool = False
 
@@ -428,6 +443,28 @@ class SkyGuardDetector:
 
         # 4. Fit dew-point-coupled residual imputers + temporal fallbacks
         self._fit_imputers(clean, clean_base_feats)
+
+        # 5. Inductive Conformal Prediction calibration (Shinkle & Mahapatra, IEEE PESGM 2025)
+        clean_x = x_train.iloc[:n_clean].reset_index(drop=True)
+        p_rf_c = self.fault_clf.predict_proba(clean_x)[:, 1]
+        p_gbdt_c = self.fault_gbdt.predict_proba(clean_x)[:, 1]
+        p_ml_c = 0.58 * p_rf_c + 0.42 * p_gbdt_c
+        p_iso_c = self._iso_anomaly_prob(clean_x)
+        p_lstm_c = lstm_train_recon.anomaly_prob[:n_clean]
+        cal_raw = 0.56 * p_ml_c + 0.22 * p_iso_c + 0.22 * p_lstm_c
+        self._cal_scores = np.sort(np.asarray(cal_raw, dtype=float))
+
+        imputed_c = self._predict_imputation_block(clean, clean_x)
+        self._cal_impute_q95 = {}
+        min_ci = {"temp": 0.75, "pres": 0.35, "rhum": 4.5}
+        for col in CORE_PARAMETERS:
+            valid_m = clean[col].notna().to_numpy()
+            if valid_m.any():
+                abs_err = np.abs(clean.loc[valid_m, col].to_numpy(dtype=float) - imputed_c[col][valid_m])
+                q95 = float(np.quantile(abs_err, 0.95))
+                self._cal_impute_q95[col] = round(max(min_ci[col], q95 * 1.15), 2)
+            else:
+                self._cal_impute_q95[col] = min_ci[col] * 2.0
 
         self.is_fitted = True
         return self
@@ -555,12 +592,46 @@ class SkyGuardDetector:
     def _impute_values(self, df: pd.DataFrame, feats: pd.DataFrame) -> dict[str, np.ndarray]:
         return self._predict_imputation_block(df, feats)
 
+    def _conformal_p_values(self, scores: np.ndarray) -> np.ndarray:
+        """Compute finite-sample conformal p-values against clean calibration nonconformity scores."""
+        cal = getattr(self, "_cal_scores", None)
+        if cal is None or len(cal) == 0:
+            return np.clip(1.0 - scores, 0.001, 1.0)
+        idx = np.searchsorted(cal, scores, side="left")
+        ge_count = len(cal) - idx
+        return np.asarray((1.0 + ge_count) / (len(cal) + 1.0), dtype=float)
+
+    @staticmethod
+    def _dempster_shafer_belief(
+        ml_prob: float,
+        temporal_prob: float,
+        spatial_sig: float | None,
+    ) -> float:
+        """Fuse independent ML, temporal KF/LSTM, and spatial graph masses (Le et al., IEEE JSEN 2025)."""
+        sources = [float(np.clip(ml_prob, 0.05, 0.95)), float(np.clip(temporal_prob, 0.05, 0.95))]
+        if spatial_sig is not None:
+            sources.append(float(np.clip(spatial_sig, 0.05, 0.95)))
+        b_anom = 0.0
+        b_norm = 0.0
+        b_unc = 1.0
+        for s in sources:
+            m_a = 0.85 * s
+            m_n = 0.85 * (1.0 - s)
+            m_u = 0.15
+            conflict = b_anom * m_n + b_norm * m_a
+            denom = max(1e-6, 1.0 - conflict)
+            new_a = (b_anom * m_a + b_anom * m_u + b_unc * m_a) / denom
+            new_n = (b_norm * m_n + b_norm * m_u + b_unc * m_n) / denom
+            new_u = (b_unc * m_u) / denom
+            b_anom, b_norm, b_unc = new_a, new_n, new_u
+        return float(np.clip(b_anom + 0.5 * b_unc, 0.0, 1.0))
+
     def predict_dataframe(
         self,
         df: pd.DataFrame,
         compute_shap: bool = True,
     ) -> pd.DataFrame:
-        """Run full hybrid detection, root-cause classification, XAI, and imputation."""
+        """Run full hybrid detection, root-cause classification, XAI, ICP uncertainty, and imputation."""
         if not self.is_fitted:
             raise RuntimeError("SkyGuardDetector must be fitted before calling predict_dataframe.")
 
@@ -610,6 +681,14 @@ class SkyGuardDetector:
                 cand_idx = np.where(candidate_mask)[0]
                 shap_matrix[cand_idx] = self.explainer.explain_batch(feats.iloc[cand_idx])
 
+        glr_max_arr = np.maximum.reduce(
+            [
+                feats["temp_glr_stat"].to_numpy(dtype=float),
+                feats["pres_glr_stat"].to_numpy(dtype=float),
+                feats["rhum_glr_stat"].to_numpy(dtype=float),
+            ]
+        )
+
         for i in range(len(work)):
             row_f = feats.iloc[i]
             raw_row = work.iloc[i]
@@ -649,9 +728,19 @@ class SkyGuardDetector:
             reasons.append(reason)
             shap_texts.append(shap_str)
 
+        score_arr = np.asarray(scores, dtype=float)
+        p_vals = self._conformal_p_values(score_arr)
+        q95 = getattr(self, "_cal_impute_q95", {"temp": 1.8, "pres": 0.8, "rhum": 9.0})
+
         out = work.copy()
         out["is_anomaly_pred"] = is_anomalies
         out["anomaly_score"] = scores
+        out["conformal_p_value"] = np.round(p_vals, 4)
+        out["kf_glr_score"] = np.round(glr_max_arr, 3)
+        out["adaptive_sampling_mode"] = [
+            "SENTINEL_BURST" if (a or g >= 4.5) else "SPARSE_NORMAL"
+            for a, g in zip(is_anomalies, glr_max_arr, strict=False)
+        ]
         out["iso_score"] = np.round(p_iso, 4)
         out["lstm_score"] = np.round(p_lstm, 4)
         out["lstm_recon_mse"] = np.round(lstm_recon.recon_mse, 4)
@@ -672,6 +761,9 @@ class SkyGuardDetector:
         out["imputed_temp"] = imputed["temp"]
         out["imputed_pres"] = imputed["pres"]
         out["imputed_rhum"] = imputed["rhum"]
+        out["imputed_temp_ci95"] = round(float(q95.get("temp", 1.8)), 2)
+        out["imputed_pres_ci95"] = round(float(q95.get("pres", 0.8)), 2)
+        out["imputed_rhum_ci95"] = round(float(q95.get("rhum", 9.0)), 2)
         out["sentinel_flag"] = feats["sentinel_flag"].to_numpy()
         out["bounds_flag"] = feats["bounds_flag"].to_numpy()
         return out
@@ -687,15 +779,12 @@ class SkyGuardDetector:
             for sid, frame in station_frames.items()
         }
 
-    def _impute_last_row(self, work: pd.DataFrame, last_feats: pd.DataFrame) -> dict[str, float]:
-        """Impute only the final observation row using recent window for peer tendency."""
-        tail_n = min(len(work), 24)
+    def _impute_last_row(self, work: pd.DataFrame, tail_feats: pd.DataFrame) -> dict[str, float]:
+        """Impute only the final observation row using real rolling tail context."""
+        tail_n = min(len(work), len(tail_feats), 24)
         tail_work = work.tail(tail_n).reset_index(drop=True)
-        tail_feats = pd.concat([last_feats] * tail_n, ignore_index=True) if tail_n > 1 else last_feats.reset_index(drop=True)
-        # Preserve exact last-row cyclic features for the final element
-        for col in ("hour_sin", "hour_cos", "doy_sin", "doy_cos"):
-            tail_feats.loc[tail_n - 1, col] = float(last_feats[col].iloc[0])
-        block = self._predict_imputation_block(tail_work, tail_feats)
+        feats_slice = tail_feats.tail(tail_n).reset_index(drop=True)
+        block = self._predict_imputation_block(tail_work, feats_slice)
         return {col: float(block[col][-1]) for col in CORE_PARAMETERS}
 
     def predict_last_row(
@@ -716,16 +805,19 @@ class SkyGuardDetector:
             lstm_recon=None,
             spatial_offsets=self._spatial_baseline_offset,
         )
-        last_feats = feats.iloc[[-1]].copy()
-        last_feats["lstm_recon_mse"] = float(lstm_recon.recon_mse[0])
-        last_feats["lstm_temp_err"] = float(lstm_recon.temp_err[0])
-        last_feats["lstm_pres_err"] = float(lstm_recon.pres_err[0])
-        last_feats["lstm_rhum_err"] = float(lstm_recon.rhum_err[0])
-        last_feats["lstm_mahalanobis"] = float(
+        tail_n = min(len(work), 24)
+        tail_feats = feats.tail(tail_n).copy().reset_index(drop=True)
+        last_pos = len(tail_feats) - 1
+        tail_feats.loc[last_pos, "lstm_recon_mse"] = float(lstm_recon.recon_mse[0])
+        tail_feats.loc[last_pos, "lstm_temp_err"] = float(lstm_recon.temp_err[0])
+        tail_feats.loc[last_pos, "lstm_pres_err"] = float(lstm_recon.pres_err[0])
+        tail_feats.loc[last_pos, "lstm_rhum_err"] = float(lstm_recon.rhum_err[0])
+        tail_feats.loc[last_pos, "lstm_mahalanobis"] = float(
             lstm_recon.mahalanobis_score[0]
             if lstm_recon.mahalanobis_score is not None
             else lstm_recon.recon_mse[0]
         )
+        last_feats = tail_feats.iloc[[-1]].copy()
         row_f = last_feats.iloc[0]
 
         rf_prob = float(self.fault_clf.predict_proba(last_feats)[0, 1])
@@ -746,7 +838,15 @@ class SkyGuardDetector:
             has_neighbors=has_neighbors,
         )
 
-        imputed = self._impute_last_row(work, last_feats)
+        imputed = self._impute_last_row(work, tail_feats)
+        clipped_score = round(float(np.clip(hybrid_score, 0.0, 1.0)), 4)
+        conf_p = round(float(self._conformal_p_values(np.array([clipped_score]))[0]), 4)
+        q95 = getattr(self, "_cal_impute_q95", {"temp": 1.8, "pres": 0.8, "rhum": 9.0})
+        glr_max = round(
+            float(max(row_f["temp_glr_stat"], row_f["pres_glr_stat"], row_f["rhum_glr_stat"])),
+            3,
+        )
+        sampling_mode = "SENTINEL_BURST" if (is_anom or glr_max >= 4.5) else "SPARSE_NORMAL"
 
         top_contribs: list[FeatureContribution] = []
         shap_str = ""
@@ -764,7 +864,7 @@ class SkyGuardDetector:
             pres=None if pd.isna(last_raw["pres"]) else float(last_raw["pres"]),
             rhum=None if pd.isna(last_raw["rhum"]) else float(last_raw["rhum"]),
             is_anomaly=is_anom,
-            anomaly_score=round(float(np.clip(hybrid_score, 0.0, 1.0)), 4),
+            anomaly_score=clipped_score,
             confidence=round(float(np.clip(conf, 0.0, 1.0)), 4),
             severity=sev,
             root_cause=cause,
@@ -779,6 +879,12 @@ class SkyGuardDetector:
             model_version=MODEL_VERSION,
             pres_roc_3h=round(float(row_f["pres_roc_3h"]), 2),
             temp_roc_1h=round(float(row_f["temp_roc_1h"]), 2),
+            conformal_p_value=conf_p,
+            imputed_temp_ci95=round(float(q95.get("temp", 1.8)), 2),
+            imputed_pres_ci95=round(float(q95.get("pres", 0.8)), 2),
+            imputed_rhum_ci95=round(float(q95.get("rhum", 9.0)), 2),
+            kf_glr_score=glr_max,
+            adaptive_sampling_mode=sampling_mode,
         )
 
     def _infer_affected_parameters(
@@ -951,7 +1057,16 @@ class SkyGuardDetector:
             or abs(row_f["pres_roc_1h"]) >= 2.5
         )
 
-        hybrid_score = 0.56 * ml_prob + 0.22 * iso_prob + 0.22 * lstm_prob
+        glr_max = float(max(row_f["temp_glr_stat"], row_f["pres_glr_stat"], row_f["rhum_glr_stat"]))
+        glr_prob = float(np.clip(glr_max / 14.0, 0.0, 1.0))
+        temporal_ev = 0.72 * lstm_prob + 0.28 * glr_prob
+        spatial_sig = (
+            float(np.clip(max(abs(t_cur) / 6.0, abs(p_cur) / 5.0, abs(r_cur) / 25.0), 0.0, 1.0))
+            if has_neighbors
+            else None
+        )
+        ds_belief = self._dempster_shafer_belief(ml_prob, temporal_ev, spatial_sig)
+        hybrid_score = 0.50 * ml_prob + 0.20 * iso_prob + 0.18 * lstm_prob + 0.12 * ds_belief
 
         if missing or sentinel:
             is_anom = True
@@ -1057,13 +1172,16 @@ class SkyGuardDetector:
         return Severity.LOW
 
     def get_model_diagnostics(self) -> dict[str, float | int | str | bool]:
-        """Return Breiman OOB generalization diagnostics and ensemble metadata."""
+        """Return Breiman OOB generalization diagnostics and IEEE ensemble metadata."""
         return {
             "rf_fault_oob_score": round(float(getattr(self.fault_clf, "oob_score_", 0.0)), 4),
             "rf_cause_oob_score": round(float(getattr(self.cause_clf, "oob_score_", 0.0)), 4),
             "subspace_iso_enabled": True,
             "gbdt_hybrid_enabled": True,
-            "imputer_mode": "residual+dew_point_aekr",
+            "kalman_glr_enabled": True,
+            "dempster_shafer_fusion": True,
+            "conformal_calibration_n": len(getattr(self, "_cal_scores", [])),
+            "imputer_mode": "residual+dew_point_aekr+icp",
         }
 
     def assess_sensor_health(
@@ -1072,7 +1190,7 @@ class SkyGuardDetector:
         station_id: str = "10637",
         window_hours: int = 168,
     ) -> SensorHealthReport:
-        """Compute per-sensor health scores and predictive maintenance recommendations."""
+        """Compute per-sensor health scores, Kalman-Wiener RUL forecasts, and maintenance advice."""
         recent = predictions_df.tail(window_hours).copy()
         feats = extract_features(
             recent,
@@ -1101,10 +1219,15 @@ class SkyGuardDetector:
 
         param_scores: dict[str, float] = {}
         param_statuses: dict[str, HealthStatus] = {}
+        rul_hours: dict[str, float | None] = {}
         actions: list[str] = []
 
         thresholds = {"temp": 2.8, "pres": 4.0, "rhum": 12.0}
         units = {"temp": "deg C", "pres": "hPa", "rhum": "%"}
+
+        # Two-stage Kalman/Wiener drift-velocity Remaining Useful Life estimation (Nguyen et al., IEEE Access 2025)
+        trend_slice = feats.tail(min(len(feats), 72))
+        t_idx = np.arange(len(trend_slice), dtype=float)
 
         for p in CORE_PARAMETERS:
             drift_ratio = min(1.5, drift_est[p] / thresholds[p])
@@ -1129,9 +1252,26 @@ class SkyGuardDetector:
                 status = HealthStatus.CRITICAL_FAULT
             param_statuses[p] = status
 
+            ewma_abs = trend_slice[f"{p}_ewma_diff"].abs().to_numpy(dtype=float)
+            slope_h = 0.0
+            if len(t_idx) >= 6 and np.var(t_idx) > 1e-6:
+                slope_h = float(np.polyfit(t_idx, ewma_abs, 1)[0])
+            cur_abs_bias = float(abs(trend_slice[f"{p}_ewma_diff"].iloc[-1])) if len(trend_slice) else drift_est[p]
+            rul_p: float | None = None
+            if drift_est[p] >= thresholds[p]:
+                rul_p = 0.0
+            elif slope_h > 0.002 and cur_abs_bias > thresholds[p] * 0.25:
+                rem = max(1.0, (thresholds[p] - cur_abs_bias) / slope_h)
+                rul_p = round(float(min(rem, 4380.0)), 1)
+            rul_hours[p] = rul_p
+
             if drift_est[p] >= thresholds[p] * 0.75 or cusum_max[p] >= 5.5:
                 actions.append(
                     f"Recalibrate {p} sensor (EWMA/48h spatial bias {drift_est[p]:.2f} {units[p]}, CUSUM={cusum_max[p]:.1f})."
+                )
+            elif rul_p is not None and rul_p <= 168.0:
+                actions.append(
+                    f"Predictive RUL warning: {p} drift projected to reach {thresholds[p]:.1f} {units[p]} tolerance in ~{rul_p:.0f}h."
                 )
             if frozen_max[p] >= 6:
                 actions.append(
@@ -1155,6 +1295,14 @@ class SkyGuardDetector:
         else:
             overall_status = HealthStatus.CRITICAL_FAULT
 
+        finite_ruls = [v for v in rul_hours.values() if v is not None]
+        min_rul = min(finite_ruls) if finite_ruls else None
+        sampling_mode = (
+            "SENTINEL_BURST"
+            if overall_status != HealthStatus.HEALTHY or (min_rul is not None and min_rul <= 72.0)
+            else "SPARSE_NORMAL"
+        )
+
         return SensorHealthReport(
             station=station_id,
             overall_status=overall_status,
@@ -1164,4 +1312,7 @@ class SkyGuardDetector:
             drift_estimates=drift_est,
             anomaly_rate_pct=round(anom_rate, 2),
             maintenance_actions=tuple(actions),
+            estimated_rul_hours=rul_hours,
+            min_rul_hours=min_rul,
+            adaptive_sampling_mode=sampling_mode,
         )

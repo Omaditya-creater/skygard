@@ -875,3 +875,24 @@ def test_seeded_csv_alerts_single_quoted_affected_parameters_and_no_store_html(t
     assert c_live1 == 200
     live_rows = json.loads(b_live1.decode("utf-8"))["alerts"]
     assert len(live_rows) == 1 and live_rows[0]["station_id"] == "LIVE_STATION_01"
+
+    # Verify /observations returns IEEE Conformal/GLR metadata and /alerts/export respects time bounds
+    post_payload = json.loads(b_post.decode("utf-8"))
+    assert "conformal_p_value" in post_payload
+    assert "imputed_uncertainty_ci95" in post_payload
+    assert "kf_glr_score" in post_payload
+    assert "adaptive_sampling_mode" in post_payload
+
+    c_exp, _, b_exp, _ = dispatch_request(
+        svc,
+        "GET",
+        "/alerts/export?start_time=2023-12-31T00:00:00Z&end_time=2024-01-02T00:00:00Z",
+    )
+    assert c_exp == 200
+    exp_text = b_exp.decode("utf-8")
+    assert "LIVE_STATION_01" in exp_text
+    assert "10637" not in exp_text
+
+    # Verify Web UI exposes new Conformal/GLR and Kalman-Wiener RUL tokens
+    assert "Conformal p=" in root_html
+    assert "Kalman-Wiener Est. RUL:" in root_html
